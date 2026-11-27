@@ -1,0 +1,256 @@
+import type {
+  CompetitorItem,
+  CopyBreakdown,
+  MyListingDraft,
+  MyServiceTier,
+  ParsedListingResult,
+  Platform,
+  PriceAlertEvent,
+  PriceDecisionAdvice,
+  ServiceCategory,
+  ServiceTier,
+  StoreData,
+} from '../types';
+import { auth } from './firebase';
+
+export const SERVICE_CATEGORIES: ServiceCategory[] = [
+  'FastGPT',
+  'Dify',
+  'Ollama本地大模型',
+  'Docker排错',
+  'AI编程环境',
+  '综合远程排错',
+];
+
+export function platformLabel(platform: Platform): string {
+  return platform === 'xiaohongshu' ? '小红书' : '闲鱼';
+}
+
+export function formatDateShort(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--';
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${m}-${day}`;
+}
+
+export function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '--';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+export function calcItemPriceStats(item: CompetitorItem) {
+  const prices = item.priceHistory.map((p) => p.price);
+  const first = prices[0] ?? item.currentPrice;
+  const min = prices.length ? Math.min(...prices) : item.currentPrice;
+  const max = prices.length ? Math.max(...prices) : item.currentPrice;
+  const changeAmount = item.currentPrice - first;
+  const changePercent = first > 0 ? Number(((changeAmount / first) * 100).toFixed(1)) : 0;
+  const isAtOrBelowTarget =
+    item.alertConfig.enabled && item.currentPrice <= item.alertConfig.targetPrice;
+  const distanceToTarget = item.currentPrice - item.alertConfig.targetPrice;
+
+  return {
+    first,
+    min,
+    max,
+    changeAmount,
+    changePercent,
+    isAtOrBelowTarget,
+    distanceToTarget,
+  };
+}
+
+export function getBrowserNotificationStatus(): NotificationPermission | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return Notification.permission;
+}
+
+export async function requestBrowserNotificationPermission(): Promise<
+  NotificationPermission | 'unsupported'
+> {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  if (Notification.permission === 'granted') return 'granted';
+  try {
+    return await Notification.requestPermission();
+  } catch {
+    return Notification.permission;
+  }
+}
+
+export function sendBrowserNotification(title: string, body: string): boolean {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return false;
+  }
+  if (Notification.permission !== 'granted') {
+    return false;
+  }
+  try {
+    new Notification(title, {
+      body,
+      tag: `jiamai-alert-${Date.now()}`,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
+  const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+  const authHeaders: Record<string, string> = token
+    ? { Authorization: `Bearer ${token}` }
+    : {};
+
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+      ...(options?.headers || {}),
+    },
+    ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `请求失败 (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getStore: () => apiFetch<StoreData>('/api/store'),
+
+  importStore: (payload: StoreData) =>
+    apiFetch<StoreData>('/api/store/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  clearSeedData: () =>
+    apiFetch<{ store: StoreData; removedItems: number }>('/api/store/clear-seed', {
+      method: 'POST',
+    }),
+
+  createItem: (payload: {
+    platform: Platform;
+    title: string;
+    sellerName: string;
+    category: ServiceCategory;
+    sourceUrl: string;
+    currentPrice: number;
+    originalPrice?: number;
+    salesSignal?: string;
+    serviceTiers: ServiceTier[];
+    description: string;
+    alertConfig: { enabled: boolean; targetPrice: number; dropPercentThreshold: number };
+    copyBreakdown?: Omit<CopyBreakdown, 'analyzedAt'>;
+    source?: 'manual' | 'ai_capture';
+    initialNote?: string;
+  }) =>
+    apiFetch<{ item: CompetitorItem; triggeredAlert: PriceAlertEvent | null }>('/api/items', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateItem: (id: string, patch: Partial<CompetitorItem>) =>
+    apiFetch<{ item: CompetitorItem }>(`/api/items/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteItem: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/items/${id}`, {
+      method: 'DELETE',
+    }),
+
+  recordPrice: (
+    id: string,
+    payload: { price: number; note?: string; source?: 'manual' | 'ai_capture' }
+  ) =>
+    apiFetch<{ item: CompetitorItem; triggeredAlert: PriceAlertEvent | null }>(
+      `/api/items/${id}/prices`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  markAlertRead: (id: string) =>
+    apiFetch<{ alert: PriceAlertEvent }>(`/api/alerts/${id}/read`, {
+      method: 'PATCH',
+    }),
+
+  markAllAlertsRead: () =>
+    apiFetch<{ alerts: PriceAlertEvent[] }>('/api/alerts/read-all', {
+      method: 'PATCH',
+    }),
+
+  deleteAlert: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/alerts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  saveDraft: (draft: Omit<MyListingDraft, 'updatedAt'>) =>
+    apiFetch<{ draft: MyListingDraft }>('/api/drafts', {
+      method: 'POST',
+      body: JSON.stringify(draft),
+    }),
+
+  deleteDraft: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/drafts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  parseListingAI: (payload: {
+    rawText?: string;
+    sourceUrl?: string;
+    imageBase64?: string;
+    imageMimeType?: string;
+  }) =>
+    apiFetch<{ parsed: ParsedListingResult }>('/api/ai/parse-listing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  analyzeCopyAI: (itemId: string) =>
+    apiFetch<{ item: CompetitorItem; breakdown: CopyBreakdown }>('/api/ai/analyze-copy', {
+      method: 'POST',
+      body: JSON.stringify({ itemId }),
+    }),
+
+  generateListingAI: (payload: {
+    platform: Platform;
+    coreFocus: string;
+    extraEdge: string;
+    tiers: MyServiceTier[];
+    referencedItemIds: string[];
+  }) =>
+    apiFetch<{
+      generated: {
+        titleOptions: string[];
+        description: string;
+        preOrderNotice: string;
+        autoReplyScript: string;
+        tags: string[];
+      };
+    }>('/api/ai/generate-listing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getPriceDecisionAdvice: (itemId: string) =>
+    apiFetch<{ advice: PriceDecisionAdvice }>('/api/ai/decision-advice', {
+      method: 'POST',
+      body: JSON.stringify({ itemId }),
+    }),
+};
