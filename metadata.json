@@ -2,5 +2,7 @@
   "name": "价脉雷达",
   "description": "小红书与闲鱼竞品价格波动监控、降价自动提醒、商品描述拆解及远程环境部署排错上架工作台。",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

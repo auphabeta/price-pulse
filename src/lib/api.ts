@@ -1,4 +1,6 @@
 import type {
+  AiProviderConfigPublic,
+  AiProviderTestResult,
   CompetitorItem,
   CopyBreakdown,
   MyListingDraft,
@@ -120,9 +122,29 @@ async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
     },
     ...options,
   });
-  const data = await res.json().catch(() => ({}));
+  const text = await res.text();
+  let data: Record<string, unknown> | null = null;
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      data = null;
+    }
+  }
   if (!res.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    const errMsg = typeof data?.error === 'string' ? data.error : `请求失败 (${res.status})`;
+    throw new Error(errMsg);
+  }
+  if (!data) {
+    const contentType = res.headers.get('content-type') || 'unknown';
+    if (contentType.includes('text/html')) {
+      throw new Error(
+        `服务端返回了网页而非接口数据（HTTP ${res.status}），可能是预览会话过期或尚未重新发布最新服务，请刷新页面或重新发布应用后重试。`
+      );
+    }
+    throw new Error(
+      `服务端返回了非 JSON 响应（HTTP ${res.status}, ${contentType}），请刷新页面或重新发布应用后重试。`
+    );
   }
   return data as T;
 }
@@ -217,7 +239,7 @@ export const api = {
     imageBase64?: string;
     imageMimeType?: string;
   }) =>
-    apiFetch<{ parsed: ParsedListingResult }>('/api/ai/parse-listing', {
+    apiFetch<{ parsed: ParsedListingResult; engine?: string }>('/api/ai/parse-listing', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -252,5 +274,36 @@ export const api = {
     apiFetch<{ advice: PriceDecisionAdvice }>('/api/ai/decision-advice', {
       method: 'POST',
       body: JSON.stringify({ itemId }),
+    }),
+
+  getAiConfig: () => apiFetch<{ config: AiProviderConfigPublic }>('/api/ai-config'),
+
+  saveAiConfig: (payload: {
+    enabled: boolean;
+    providerName: string;
+    baseUrl: string;
+    model: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }) =>
+    apiFetch<{ config: AiProviderConfigPublic }>('/api/ai-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  testAiConfig: (payload: {
+    providerName: string;
+    baseUrl: string;
+    model: string;
+    apiKey?: string;
+  }) =>
+    apiFetch<{ result: AiProviderTestResult }>('/api/ai-config/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAiConfig: () =>
+    apiFetch<{ config: AiProviderConfigPublic }>('/api/ai-config', {
+      method: 'DELETE',
     }),
 };

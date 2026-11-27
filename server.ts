@@ -8,29 +8,43 @@ import {
   addUserPriceSnapshot,
   clearUserSeedData,
   createUserItem,
+  deleteUserAiConfig,
   deleteUserAlert,
   deleteUserDraft,
   deleteUserItem,
+  getActiveThirdPartyAiConfig,
+  getUserAiConfig,
+  getUserAiEncryptedKey,
   getUserItemById,
   getUserStore,
   importUserStore,
   markAllUserAlertsRead,
   markUserAlertRead,
   updateUserItem,
+  upsertUserAiConfig,
   upsertUserDraft,
 } from './src/db/repository.ts';
 import {
+  GeminiUpstreamError,
   analyzeCompetitorCopy,
   generateMyListingCopy,
   generatePriceDecisionAdvice,
   parseListingWithGemini,
 } from './server/gemini.ts';
+import {
+  analyzeCompetitorCopyWithThirdParty,
+  generateMyListingCopyWithThirdParty,
+  generatePriceDecisionAdviceWithThirdParty,
+  parseListingWithThirdParty,
+  testThirdPartyAiConnection,
+} from './server/thirdPartyAi.ts';
+import { normalizeAndValidateAiBaseUrl } from './server/urlGuard.ts';
 
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   // ---------- Store / Bootstrap ----------
   app.get('/api/store', requireAuth, async (req: AuthRequest, res) => {
@@ -218,7 +232,89 @@ async function startServer() {
     }
   });
 
-  // ---------- Gemini AI Proxy Routes ----------
+  // ---------- Third-Party AI Provider Config (Encrypted at Rest) ----------
+  app.get('/api/ai-config', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const config = await getUserAiConfig(req.user!.uid);
+      res.json({ config });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '读取 AI 接入配置失败' });
+    }
+  });
+
+  app.put('/api/ai-config', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const enabled = Boolean(body.enabled);
+      const providerName = typeof body.providerName === 'string' ? body.providerName.trim() : '';
+      const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+      const model = typeof body.model === 'string' ? body.model.trim() : '';
+      const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : undefined;
+      const clearApiKey = Boolean(body.clearApiKey);
+
+      const normalizedBaseUrl = rawBaseUrl ? normalizeAndValidateAiBaseUrl(rawBaseUrl) : '';
+      if (enabled && !normalizedBaseUrl) {
+        res.status(400).json({ error: '启用第三方 AI 前，请填写有效的 HTTPS 接口地址。' });
+        return;
+      }
+      if (enabled && !model) {
+        res.status(400).json({ error: '启用第三方 AI 前，请填写模型名称（例如 gpt-4o-mini、deepseek-chat）。' });
+        return;
+      }
+
+      const config = await upsertUserAiConfig(req.user!.uid, {
+        enabled,
+        providerName,
+        baseUrl: normalizedBaseUrl,
+        model,
+        apiKey,
+        clearApiKey,
+      });
+      res.json({ config });
+    } catch (err) {
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message || '保存 AI 接入配置失败' });
+    }
+  });
+
+  app.post('/api/ai-config/test', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const rawBaseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : '';
+      const model = typeof body.model === 'string' ? body.model.trim() : '';
+      const providerName = typeof body.providerName === 'string' ? body.providerName.trim() : '第三方 AI';
+      const typedApiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+
+      const normalizedBaseUrl = normalizeAndValidateAiBaseUrl(rawBaseUrl);
+      const effectiveKey = typedApiKey || (await getUserAiEncryptedKey(req.user!.uid));
+      if (!effectiveKey) {
+        res.status(400).json({ error: '请先输入第三方 API Key（或先保存加密密钥）后再测试连接。' });
+        return;
+      }
+
+      const result = await testThirdPartyAiConnection({
+        providerName,
+        baseUrl: normalizedBaseUrl,
+        model,
+        apiKey: effectiveKey,
+      });
+      res.json({ result });
+    } catch (err) {
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 400;
+      res.status(status).json({ error: (err as Error).message || '连接测试失败，请检查配置' });
+    }
+  });
+
+  app.delete('/api/ai-config', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const config = await deleteUserAiConfig(req.user!.uid);
+      res.json({ config });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '清除 AI 接入配置失败' });
+    }
+  });
+
+  // ---------- AI Proxy Routes (Third-Party if Enabled, Otherwise Built-In Gemini) ----------
   app.post('/api/ai/parse-listing', requireAuth, async (req: AuthRequest, res) => {
     try {
       const { rawText, sourceUrl, imageBase64, imageMimeType } = req.body ?? {};
@@ -226,16 +322,30 @@ async function startServer() {
         res.status(400).json({ error: '请至少粘贴商品文本或上传/粘贴一张商品截图' });
         return;
       }
-      const parsed = await parseListingWithGemini({
-        rawText,
-        sourceUrl,
-        imageBase64,
-        imageMimeType,
+      const thirdPartyCfg = await getActiveThirdPartyAiConfig(req.user!.uid);
+      const parsed = thirdPartyCfg
+        ? await parseListingWithThirdParty(thirdPartyCfg, {
+            rawText,
+            sourceUrl,
+            imageBase64,
+            imageMimeType,
+          })
+        : await parseListingWithGemini({
+            rawText,
+            sourceUrl,
+            imageBase64,
+            imageMimeType,
+          });
+      res.json({
+        parsed,
+        engine: thirdPartyCfg
+          ? `${thirdPartyCfg.providerName} (${thirdPartyCfg.model})`
+          : '内置默认引擎',
       });
-      res.json({ parsed });
     } catch (err) {
-      console.error('[AI parse-listing error]', err);
-      res.status(500).json({
+      console.error('[AI parse-listing error]', (err as Error).message);
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 500;
+      res.status(status).json({
         error: (err as Error).message || 'AI 解析商品信息失败，请稍后重试',
       });
     }
@@ -249,12 +359,16 @@ async function startServer() {
         res.status(404).json({ error: '未找到该监控商品' });
         return;
       }
-      const breakdown = await analyzeCompetitorCopy(item);
+      const thirdPartyCfg = await getActiveThirdPartyAiConfig(req.user!.uid);
+      const breakdown = thirdPartyCfg
+        ? await analyzeCompetitorCopyWithThirdParty(thirdPartyCfg, item)
+        : await analyzeCompetitorCopy(item);
       const updated = await updateUserItem(req.user!.uid, item.id, { copyBreakdown: breakdown });
       res.json({ item: updated || { ...item, copyBreakdown: breakdown }, breakdown });
     } catch (err) {
-      console.error('[AI analyze-copy error]', err);
-      res.status(500).json({
+      console.error('[AI analyze-copy error]', (err as Error).message);
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 500;
+      res.status(status).json({
         error: (err as Error).message || 'AI 拆解商品文案失败，请稍后重试',
       });
     }
@@ -268,19 +382,24 @@ async function startServer() {
         ? store.items.filter((i) => referencedItemIds.includes(i.id))
         : store.items.slice(0, 3);
 
-      const generated = await generateMyListingCopy({
-        platform: platform === 'xiaohongshu' ? 'xiaohongshu' : 'xianyu',
+      const thirdPartyCfg = await getActiveThirdPartyAiConfig(req.user!.uid);
+      const payload = {
+        platform: (platform === 'xiaohongshu' ? 'xiaohongshu' : 'xianyu') as 'xiaohongshu' | 'xianyu',
         coreFocus:
           coreFocus ||
           '远程协助代部署与最后一公里排错（FastGPT、Dify、Ollama本地大模型、Docker容器、AI编程工具环境配置）',
         extraEdge: extraEdge || '',
         tiers: Array.isArray(tiers) ? tiers : [],
         competitors: selectedCompetitors,
-      });
+      };
+      const generated = thirdPartyCfg
+        ? await generateMyListingCopyWithThirdParty(thirdPartyCfg, payload)
+        : await generateMyListingCopy(payload);
       res.json({ generated });
     } catch (err) {
-      console.error('[AI generate-listing error]', err);
-      res.status(500).json({
+      console.error('[AI generate-listing error]', (err as Error).message);
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 500;
+      res.status(status).json({
         error: (err as Error).message || 'AI 生成上架文案失败，请稍后重试',
       });
     }
@@ -295,14 +414,28 @@ async function startServer() {
         res.status(404).json({ error: '未找到对应的监控商品' });
         return;
       }
-      const advice = await generatePriceDecisionAdvice(targetItem, store.items);
+      const thirdPartyCfg = await getActiveThirdPartyAiConfig(req.user!.uid);
+      const advice = thirdPartyCfg
+        ? await generatePriceDecisionAdviceWithThirdParty(thirdPartyCfg, targetItem, store.items)
+        : await generatePriceDecisionAdvice(targetItem, store.items);
       res.json({ advice });
     } catch (err) {
-      console.error('[AI decision-advice error]', err);
-      res.status(500).json({
+      console.error('[AI decision-advice error]', (err as Error).message);
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 500;
+      res.status(status).json({
         error: (err as Error).message || 'AI 生成辅助决策建议失败，请稍后重试',
       });
     }
+  });
+
+  // Ensure /api/* always returns JSON on malformed body / payload-too-large / unhandled errors
+  app.use('/api', (err: Error & { status?: number; type?: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = err.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+    if (err.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({ error: '上传的截图体积过大，请适当压缩或裁剪截图后再试。' });
+      return;
+    }
+    res.status(status).json({ error: err.message || '服务端请求处理失败，请稍后重试。' });
   });
 
   // ---------- Vite Dev / Static Prod ----------

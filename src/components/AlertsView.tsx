@@ -24,6 +24,7 @@ import {
 interface AlertsViewProps {
   items: CompetitorItem[];
   alerts: PriceAlertEvent[];
+  activeAiLabel?: string;
   onItemUpdated: (item: CompetitorItem) => void;
   onAlertsUpdated: (alerts: PriceAlertEvent[]) => void;
   onOpenItem: (item: CompetitorItem) => void;
@@ -43,6 +44,7 @@ function actionStyle(action: DecisionAction): { textClass: string; label: string
 export default function AlertsView({
   items,
   alerts,
+  activeAiLabel,
   onItemUpdated,
   onAlertsUpdated,
   onOpenItem,
@@ -246,7 +248,12 @@ export default function AlertsView({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] pb-4">
           <div>
             <h3 className="text-sm font-semibold text-[#0F172A]">
-              Gemini 辅助决策建议
+              AI 辅助决策建议
+              {activeAiLabel && (
+                <span className="ml-2 text-xs font-normal text-[#64748B]">
+                  · 当前引擎：{activeAiLabel}
+                </span>
+              )}
             </h3>
             <p className="mt-0.5 text-xs text-[#64748B]">
               结合单品历史报价轨迹与全市场平均波动率，在竞品价格更新时给出「立即入手」「观望」或「等待反弹」的操作判断
@@ -383,7 +390,7 @@ export default function AlertsView({
           </div>
         ) : (
           <div className="mt-4 py-4 text-xs text-[#64748B]">
-            选择上方任意商品或点击下方任意降价预警行中的「辅助决策建议」，Gemini 将基于完整历史报价与市场平均波动率给出「立即入手」「观望」或「等待反弹」判断。
+            选择上方任意商品或点击下方任意降价预警行中的「辅助决策建议」，AI 将基于完整历史报价与市场平均波动率给出「立即入手」「观望」或「等待反弹」判断。
           </div>
         )}
       </section>

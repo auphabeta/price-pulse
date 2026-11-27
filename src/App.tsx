@@ -4,6 +4,7 @@ import {
   Bell,
   Download,
   FileText,
+  KeyRound,
   Layers,
   Loader2,
   LogOut,
@@ -14,7 +15,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { CompetitorItem, MyListingDraft, PriceAlertEvent, StoreData } from './types';
+import type {
+  AiProviderConfigPublic,
+  CompetitorItem,
+  MyListingDraft,
+  PriceAlertEvent,
+  StoreData,
+} from './types';
 import { api, platformLabel, sendBrowserNotification } from './lib/api';
 import { auth } from './lib/firebase';
 import AuthGate from './components/AuthGate';
@@ -22,16 +29,18 @@ import RadarView from './components/RadarView';
 import CopyLibraryView from './components/CopyLibraryView';
 import AlertsView from './components/AlertsView';
 import WorkbenchView from './components/WorkbenchView';
+import AiConfigView from './components/AiConfigView';
 import CaptureModal from './components/CaptureModal';
 import ItemDetailDrawer from './components/ItemDetailDrawer';
 
-type NavSection = 'radar' | 'copy' | 'alerts' | 'workbench';
+type NavSection = 'radar' | 'copy' | 'alerts' | 'workbench' | 'ai-settings';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; subtitle: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'radar', label: '价格雷达总览', subtitle: '竞品波动追踪与打卡', icon: Radar },
   { id: 'copy', label: '竞品文案拆解', subtitle: '原文阅读与并排对比', icon: FileText },
   { id: 'alerts', label: '降价提醒中心', subtitle: '阈值规则与桌面通知', icon: Bell },
   { id: 'workbench', label: '我的上架工坊', subtitle: '远程排错定价与文案', icon: Layers },
+  { id: 'ai-settings', label: 'AI 接入配置', subtitle: '第三方模型地址与加密密钥', icon: KeyRound },
 ];
 
 export default function App() {
@@ -42,6 +51,8 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [store, setStore] = useState<StoreData>({ items: [], alerts: [], drafts: [] });
+  const [aiConfig, setAiConfig] = useState<AiProviderConfigPublic | null>(null);
+  const [aiConfigLoading, setAiConfigLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -71,6 +82,7 @@ export default function App() {
       setAuthReady(true);
       if (!firebaseUser) {
         setStore({ items: [], alerts: [], drafts: [] });
+        setAiConfig(null);
         setSelectedItemId(null);
       }
     });
@@ -79,14 +91,22 @@ export default function App() {
 
   const loadData = async () => {
     setLoading(true);
+    setAiConfigLoading(true);
     setLoadError(null);
     try {
-      const data = await api.getStore();
+      const [data, aiCfgRes] = await Promise.all([
+        api.getStore(),
+        api.getAiConfig().catch(() => ({ config: null })),
+      ]);
       setStore(data);
+      if (aiCfgRes.config) {
+        setAiConfig(aiCfgRes.config);
+      }
     } catch (err) {
       setLoadError((err as Error).message || '加载数据失败，请刷新重试');
     } finally {
       setLoading(false);
+      setAiConfigLoading(false);
     }
   };
 
@@ -267,6 +287,15 @@ export default function App() {
                     }`}
                   >
                     {unreadAlertsCount}
+                  </span>
+                )}
+                {nav.id === 'ai-settings' && aiConfig?.enabled && (
+                  <span
+                    className={`text-[11px] font-medium ${
+                      active ? 'text-white/90' : 'text-[#16A34A]'
+                    }`}
+                  >
+                    已启用
                   </span>
                 )}
               </button>
@@ -540,6 +569,11 @@ export default function App() {
             <AlertsView
               items={store.items}
               alerts={store.alerts}
+              activeAiLabel={
+                aiConfig?.enabled
+                  ? `${aiConfig.providerName || '第三方 AI'} (${aiConfig.model})`
+                  : '内置默认引擎'
+              }
               onItemUpdated={handleItemUpdated}
               onAlertsUpdated={(nextAlerts) =>
                 setStore((prev) => ({ ...prev, alerts: nextAlerts }))
@@ -547,13 +581,20 @@ export default function App() {
               onOpenItem={(item) => setSelectedItemId(item.id)}
               onTriggerTestToast={(msg) => showToast(msg, 'alert')}
             />
-          ) : (
+          ) : section === 'workbench' ? (
             <WorkbenchView
               items={store.items}
               drafts={store.drafts}
               preselectedRefIds={workbenchRefIds}
               onDraftSaved={handleDraftSaved}
               onDraftDeleted={handleDraftDeleted}
+            />
+          ) : (
+            <AiConfigView
+              config={aiConfig}
+              loading={aiConfigLoading}
+              onConfigChanged={setAiConfig}
+              onNotify={showToast}
             />
           )}
         </main>
@@ -564,6 +605,12 @@ export default function App() {
         open={captureOpen}
         items={store.items}
         defaultTargetItemId={captureTargetItemId}
+        activeAiLabel={
+          aiConfig?.enabled
+            ? `${aiConfig.providerName || '第三方 AI'} (${aiConfig.model})`
+            : '内置默认引擎'
+        }
+        onOpenAiConfig={() => setSection('ai-settings')}
         onClose={() => {
           setCaptureOpen(false);
           setCaptureTargetItemId(null);

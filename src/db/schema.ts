@@ -92,10 +92,27 @@ export const listingDrafts = pgTable('listing_drafts', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-export const usersRelations = relations(users, ({ many }) => ({
+export const aiProviderConfigs = pgTable('ai_provider_configs', {
+  userUid: text('user_uid')
+    .primaryKey()
+    .references(() => users.uid, { onDelete: 'cascade' }),
+  enabled: boolean('enabled').notNull().default(false),
+  providerName: text('provider_name').notNull().default(''),
+  baseUrl: text('base_url').notNull().default(''),
+  model: text('model').notNull().default(''),
+  encryptedApiKey: text('encrypted_api_key').notNull().default(''),
+  apiKeyMasked: text('api_key_masked').notNull().default(''),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const usersRelations = relations(users, ({ one, many }) => ({
   competitorItems: many(competitorItems),
   priceAlerts: many(priceAlerts),
   listingDrafts: many(listingDrafts),
+  aiProviderConfig: one(aiProviderConfigs, {
+    fields: [users.uid],
+    references: [aiProviderConfigs.userUid],
+  }),
 }));
 
 export const competitorItemsRelations = relations(competitorItems, ({ one, many }) => ({
@@ -128,6 +145,13 @@ export const priceAlertsRelations = relations(priceAlerts, ({ one }) => ({
 export const listingDraftsRelations = relations(listingDrafts, ({ one }) => ({
   user: one(users, {
     fields: [listingDrafts.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const aiProviderConfigsRelations = relations(aiProviderConfigs, ({ one }) => ({
+  user: one(users, {
+    fields: [aiProviderConfigs.userUid],
     references: [users.uid],
   }),
 }));

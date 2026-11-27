@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type GenerateContentParameters, type GenerateContentResponse } from '@google/genai';
 import type {
   CompetitorItem,
   CopyBreakdown,
@@ -9,10 +9,23 @@ import type {
   PriceDecisionAdvice,
 } from '../src/types.ts';
 
+export class GeminiUpstreamError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 500) {
+    super(message);
+    this.name = 'GeminiUpstreamError';
+    this.statusCode = statusCode;
+  }
+}
+
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error('服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 中检查密钥配置。');
+    throw new GeminiUpstreamError(
+      '服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 中检查密钥配置。',
+      500
+    );
   }
   return new GoogleGenAI({
     apiKey,
@@ -24,7 +37,130 @@ function getClient(): GoogleGenAI {
   });
 }
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
+function extractErrorMeta(err: unknown): { status: number; rawMessage: string } {
+  const anyErr = err as { status?: number; code?: number; message?: string };
+  let status = Number(anyErr?.status || anyErr?.code || 0);
+  const rawMessage = String(anyErr?.message || err || '');
+
+  if (!status && rawMessage.includes('{')) {
+    try {
+      const jsonStart = rawMessage.indexOf('{');
+      const parsed = JSON.parse(rawMessage.slice(jsonStart)) as {
+        error?: { code?: number; status?: string; message?: string };
+      };
+      if (parsed?.error?.code) {
+        status = Number(parsed.error.code);
+      }
+    } catch {
+      // ignore non-JSON message
+    }
+  }
+
+  if (!status) {
+    if (/503|UNAVAILABLE|high demand|overloaded/i.test(rawMessage)) status = 503;
+    else if (/429|RESOURCE_EXHAUSTED|quota/i.test(rawMessage)) status = 429;
+    else if (/403|PERMISSION_DENIED/i.test(rawMessage)) status = 403;
+    else if (/400|API_KEY_INVALID|INVALID_ARGUMENT/i.test(rawMessage)) status = 400;
+    else if (/404|NOT_FOUND/i.test(rawMessage)) status = 404;
+    else if (/500|502|504|DEADLINE_EXCEEDED/i.test(rawMessage)) status = 503;
+  }
+
+  return { status, rawMessage };
+}
+
+function isRetryableTransientError(status: number, rawMessage: string): boolean {
+  if (status === 503 || status === 500 || status === 502 || status === 504 || status === 429) {
+    return true;
+  }
+  return /UNAVAILABLE|high demand|overloaded|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+    rawMessage
+  );
+}
+
+function toFriendlyGeminiError(err: unknown): GeminiUpstreamError {
+  if (err instanceof GeminiUpstreamError) return err;
+  const { status, rawMessage } = extractErrorMeta(err);
+
+  if (status === 503 || /UNAVAILABLE|high demand|overloaded/i.test(rawMessage)) {
+    return new GeminiUpstreamError(
+      'Gemini 模型当前处于高并发高峰期（503 临时繁忙），系统已自动重试并尝试备用模型仍未接通，请等待 10–30 秒后重试。',
+      503
+    );
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota/i.test(rawMessage)) {
+    return new GeminiUpstreamError(
+      '当前 Gemini API 请求配额已达上限（429），请稍后再试，或在 Settings > Secrets 中配置更高配额的密钥。',
+      429
+    );
+  }
+  if (status === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(rawMessage)) {
+    return new GeminiUpstreamError(
+      'Gemini API 密钥鉴权失败，请在 Settings > Secrets 中检查 GEMINI_API_KEY 配置。',
+      403
+    );
+  }
+  return new GeminiUpstreamError(
+    `AI 服务调用失败（${status || '未知错误'}），请稍后重试。`,
+    status >= 400 && status < 600 ? status : 500
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: Omit<GenerateContentParameters, 'model'>
+): Promise<GenerateContentResponse> {
+  const attempts: Array<{ model: string; delayBeforeMs: number; useLowThinking: boolean }> = [
+    { model: PRIMARY_MODEL, delayBeforeMs: 0, useLowThinking: true },
+    { model: PRIMARY_MODEL, delayBeforeMs: 900, useLowThinking: true },
+    { model: FALLBACK_MODEL, delayBeforeMs: 600, useLowThinking: false },
+    { model: FALLBACK_MODEL, delayBeforeMs: 1400, useLowThinking: false },
+  ];
+
+  let lastErr: unknown;
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    const attempt = attempts[i];
+    if (attempt.delayBeforeMs > 0) {
+      const jitter = Math.floor(Math.random() * 250);
+      await sleep(attempt.delayBeforeMs + jitter);
+    }
+
+    try {
+      const mergedConfig = attempt.useLowThinking
+        ? {
+            ...params.config,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          }
+        : params.config;
+
+      return await ai.models.generateContent({
+        ...params,
+        model: attempt.model,
+        config: mergedConfig,
+      });
+    } catch (err) {
+      lastErr = err;
+      const { status, rawMessage } = extractErrorMeta(err);
+      console.warn(
+        `[Gemini attempt ${i + 1}/${attempts.length} failed] model=${attempt.model} status=${status || 'unknown'}: ${rawMessage.slice(0, 200)}`
+      );
+
+      // Non-transient errors (invalid key, permission denied, bad request) fail fast
+      if (!isRetryableTransientError(status, rawMessage)) {
+        break;
+      }
+    }
+  }
+
+  throw toFriendlyGeminiError(lastErr);
+}
 
 export async function parseListingWithGemini(input: {
   rawText?: string;
@@ -61,8 +197,7 @@ ${input.rawText || '（用户仅上传了截图，请直接从图片 OCR 并解�
 
   parts.push({ text: promptText });
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+  const response = await generateContentWithRetry(ai, {
     contents: { parts },
     config: {
       responseMimeType: 'application/json',
@@ -169,8 +304,7 @@ ${item.description}
 4. conversionTriggers：2-3条，提炼其价格锚点或促单细节。
 5. differentiationGap：1段具体可落地的差异化切入建议，指出该竞品的薄弱环节以及我们如何主打「最后一公里排错」反超。`;
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+  const response = await generateContentWithRetry(ai, {
     contents: prompt,
     config: {
       responseMimeType: 'application/json',
@@ -260,8 +394,7 @@ ${competitorContext || '暂无指定竞品，请基于 50-100 元主流技术排
 4. autoReplyScript：私信自动回复 / 首句接待话术（50-90字，快速引导对方发报错截图并促成下单）。
 5. tags：5-7 个精准流量关键词标签（纯文字，不含 #）。`;
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+  const response = await generateContentWithRetry(ai, {
     contents: prompt,
     config: {
       responseMimeType: 'application/json',
@@ -365,8 +498,7 @@ ${historyLines}
 4. rationale：2–3条具体数据依据（每条 1 句话，引用历史高低点、目标价差、以及该品波动率 vs 市场平均波动率）。
 5. suggestedNextMove：1条可立即执行的动作建议（包含具体的价格参考或目标预警价微调建议）。`;
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+  const response = await generateContentWithRetry(ai, {
     contents: prompt,
     config: {
       responseMimeType: 'application/json',

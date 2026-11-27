@@ -135,3 +135,25 @@ export interface PriceDecisionAdvice {
   generatedAt: string;
 }
 
+export interface AiProviderConfigPublic {
+  enabled: boolean;
+  providerName: string;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  updatedAt: string | null;
+}
+
+export interface AiProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  replyPreview: string;
+  pingEndpoint?: string;
+  httpStatus?: number;
+  availableModelsCount?: number;
+  modelWarning?: string;
+}
+
+

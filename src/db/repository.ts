@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  aiProviderConfigs,
   competitorItems,
   listingDrafts,
   priceAlerts,
@@ -9,6 +10,7 @@ import {
   users,
 } from './schema.ts';
 import type {
+  AiProviderConfigPublic,
   CompetitorItem,
   CopyBreakdown,
   MyListingDraft,
@@ -20,6 +22,8 @@ import type {
   StoreData,
 } from '../types.ts';
 import { INITIAL_STORE_DATA } from '../../server/seedData.ts';
+import { decryptApiKey, encryptApiKey, maskApiKey } from '../../server/crypto.ts';
+import type { ActiveThirdPartyAiConfig } from '../../server/thirdPartyAi.ts';
 
 function evaluatePriceDropAlert(
   item: {
@@ -820,3 +824,158 @@ export async function importUserStore(uid: string, incoming: StoreData): Promise
     throw new Error('导入备份数据到云端数据库失败，请稍后重试。', { cause: error });
   }
 }
+
+function mapAiConfigPublic(
+  row: typeof aiProviderConfigs.$inferSelect | undefined
+): AiProviderConfigPublic {
+  if (!row) {
+    return {
+      enabled: false,
+      providerName: '',
+      baseUrl: '',
+      model: '',
+      hasApiKey: false,
+      apiKeyMasked: '',
+      updatedAt: null,
+    };
+  }
+  return {
+    enabled: row.enabled,
+    providerName: row.providerName,
+    baseUrl: row.baseUrl,
+    model: row.model,
+    hasApiKey: Boolean(row.encryptedApiKey),
+    apiKeyMasked: row.apiKeyMasked,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function getUserAiConfig(uid: string): Promise<AiProviderConfigPublic> {
+  try {
+    const [row] = await db
+      .select()
+      .from(aiProviderConfigs)
+      .where(eq(aiProviderConfigs.userUid, uid))
+      .limit(1);
+    return mapAiConfigPublic(row);
+  } catch (error) {
+    console.error('Database query failed in getUserAiConfig:', error);
+    throw new Error('读取第三方 AI 配置失败，请稍后重试。', { cause: error });
+  }
+}
+
+export async function getUserAiEncryptedKey(uid: string): Promise<string> {
+  const [row] = await db
+    .select({ encryptedApiKey: aiProviderConfigs.encryptedApiKey })
+    .from(aiProviderConfigs)
+    .where(eq(aiProviderConfigs.userUid, uid))
+    .limit(1);
+  if (!row?.encryptedApiKey) return '';
+  return decryptApiKey(row.encryptedApiKey);
+}
+
+export async function getActiveThirdPartyAiConfig(
+  uid: string
+): Promise<ActiveThirdPartyAiConfig | null> {
+  const [row] = await db
+    .select()
+    .from(aiProviderConfigs)
+    .where(eq(aiProviderConfigs.userUid, uid))
+    .limit(1);
+
+  if (!row || !row.enabled) return null;
+  if (!row.baseUrl.trim() || !row.model.trim() || !row.encryptedApiKey.trim()) {
+    throw new Error('已启用第三方 AI，但接口地址、模型名称或加密密钥不完整，请在「AI 接入配置」中补全或关闭开关。');
+  }
+
+  const apiKey = decryptApiKey(row.encryptedApiKey);
+  return {
+    providerName: row.providerName || '第三方 AI',
+    baseUrl: row.baseUrl,
+    model: row.model,
+    apiKey,
+  };
+}
+
+export async function upsertUserAiConfig(
+  uid: string,
+  input: {
+    enabled: boolean;
+    providerName: string;
+    baseUrl: string;
+    model: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }
+): Promise<AiProviderConfigPublic> {
+  try {
+    const [existing] = await db
+      .select()
+      .from(aiProviderConfigs)
+      .where(eq(aiProviderConfigs.userUid, uid))
+      .limit(1);
+
+    let nextEncryptedKey = existing?.encryptedApiKey || '';
+    let nextMaskedKey = existing?.apiKeyMasked || '';
+
+    if (input.clearApiKey) {
+      nextEncryptedKey = '';
+      nextMaskedKey = '';
+    } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+      nextEncryptedKey = encryptApiKey(input.apiKey.trim());
+      nextMaskedKey = maskApiKey(input.apiKey.trim());
+    }
+
+    if (input.enabled && (!input.baseUrl.trim() || !input.model.trim() || !nextEncryptedKey)) {
+      throw new Error('启用第三方 AI 前，必须配置有效的接口地址、模型名称与 API Key。');
+    }
+
+    const now = new Date();
+    const values = {
+      userUid: uid,
+      enabled: input.enabled,
+      providerName: input.providerName.trim().slice(0, 64),
+      baseUrl: input.baseUrl.trim(),
+      model: input.model.trim().slice(0, 128),
+      encryptedApiKey: nextEncryptedKey,
+      apiKeyMasked: nextMaskedKey,
+      updatedAt: now,
+    };
+
+    if (existing) {
+      await db
+        .update(aiProviderConfigs)
+        .set({
+          enabled: values.enabled,
+          providerName: values.providerName,
+          baseUrl: values.baseUrl,
+          model: values.model,
+          encryptedApiKey: values.encryptedApiKey,
+          apiKeyMasked: values.apiKeyMasked,
+          updatedAt: now,
+        })
+        .where(eq(aiProviderConfigs.userUid, uid));
+    } else {
+      await db.insert(aiProviderConfigs).values(values);
+    }
+
+    return mapAiConfigPublic(values);
+  } catch (error) {
+    if (error instanceof Error && !('code' in error)) {
+      throw error;
+    }
+    console.error('Database query failed in upsertUserAiConfig:', error);
+    throw new Error('保存第三方 AI 配置失败，请稍后重试。', { cause: error });
+  }
+}
+
+export async function deleteUserAiConfig(uid: string): Promise<AiProviderConfigPublic> {
+  try {
+    await db.delete(aiProviderConfigs).where(eq(aiProviderConfigs.userUid, uid));
+    return mapAiConfigPublic(undefined);
+  } catch (error) {
+    console.error('Database query failed in deleteUserAiConfig:', error);
+    throw new Error('清除第三方 AI 配置失败，请稍后重试。', { cause: error });
+  }
+}
+
