@@ -142,6 +142,26 @@ export default function App() {
     }
   };
 
+  const handleBatchItemsCreated = (
+    createdItems: CompetitorItem[],
+    triggeredAlerts: PriceAlertEvent[]
+  ) => {
+    if (createdItems.length === 0) return;
+    setStore((prev) => ({
+      ...prev,
+      items: [...createdItems, ...prev.items],
+      alerts: triggeredAlerts.length > 0 ? [...triggeredAlerts, ...prev.alerts] : prev.alerts,
+    }));
+    if (triggeredAlerts.length > 0) {
+      showToast(
+        `已批量入库 ${createdItems.length} 条竞品，并触发 ${triggeredAlerts.length} 条降价预警`,
+        'alert'
+      );
+    } else {
+      showToast(`已成功批量入库 ${createdItems.length} 条竞品数据`);
+    }
+  };
+
   const handleItemUpdated = (updated: CompetitorItem) => {
     setStore((prev) => ({
       ...prev,
@@ -616,6 +636,7 @@ export default function App() {
           setCaptureTargetItemId(null);
         }}
         onItemCreated={handleItemCreated}
+        onBatchItemsCreated={handleBatchItemsCreated}
         onPriceUpdated={handlePriceUpdated}
       />
 

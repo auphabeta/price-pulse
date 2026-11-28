@@ -17,6 +17,8 @@ import type {
   ServiceTier,
 } from '../types';
 import { api, platformLabel, SERVICE_CATEGORIES } from '../lib/api';
+import { compressScreenshotFile } from '../lib/imageCompress';
+import BatchCapturePanel, { type BatchCapturePanelHandle } from './BatchCapturePanel';
 
 interface CaptureModalProps {
   open: boolean;
@@ -26,6 +28,7 @@ interface CaptureModalProps {
   onOpenAiConfig?: () => void;
   onClose: () => void;
   onItemCreated: (item: CompetitorItem, triggeredAlert: PriceAlertEvent | null) => void;
+  onBatchItemsCreated?: (items: CompetitorItem[], triggeredAlerts: PriceAlertEvent[]) => void;
   onPriceUpdated: (item: CompetitorItem, triggeredAlert: PriceAlertEvent | null) => void;
 }
 
@@ -37,11 +40,13 @@ export default function CaptureModal({
   onOpenAiConfig,
   onClose,
   onItemCreated,
+  onBatchItemsCreated,
   onPriceUpdated,
 }: CaptureModalProps) {
-  const [mode, setMode] = useState<'new' | 'update'>('new');
+  const [mode, setMode] = useState<'new' | 'batch' | 'update'>('new');
   const [targetItemId, setTargetItemId] = useState<string>('');
   const [step, setStep] = useState<'input' | 'review'>('input');
+  const batchPanelRef = useRef<BatchCapturePanelHandle>(null);
 
   // Step 1: Raw multimodal capture inputs
   const [rawText, setRawText] = useState('');
@@ -88,69 +93,41 @@ export default function CaptureModal({
     }
   }, [open, defaultTargetItemId, items]);
 
-  const handleImageFile = (file: File) => {
-    if (!file.type.startsWith('image/')) {
-      setError('请上传 PNG、JPG 或 WEBP 格式的商品截图');
-      return;
+  const handleImageFile = async (file: File) => {
+    try {
+      const compressed = await compressScreenshotFile(file);
+      setImagePreview(compressed.preview);
+      setImageBase64(compressed.base64);
+      setImageMimeType(compressed.mimeType);
+      setError(null);
+    } catch (err) {
+      setError((err as Error).message || '请上传 PNG、JPG 或 WEBP 格式的商品截图');
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const rawDataUrl = String(reader.result || '');
-      const applyDataUrl = (dataUrl: string, mime: string) => {
-        const commaIdx = dataUrl.indexOf(',');
-        if (commaIdx > 0) {
-          setImagePreview(dataUrl);
-          setImageBase64(dataUrl.slice(commaIdx + 1));
-          setImageMimeType(mime);
-          setError(null);
-        }
-      };
-
-      // Compress large screenshots to keep cross-border vision uploads fast and reduce token latency
-      const img = new Image();
-      img.onload = () => {
-        const maxSide = 1280;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const shouldCompress = scale < 1 || file.size > 250 * 1024;
-        if (!shouldCompress) {
-          applyDataUrl(rawDataUrl, file.type || 'image/png');
-          return;
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          applyDataUrl(rawDataUrl, file.type || 'image/png');
-          return;
-        }
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const compressedUrl = canvas.toDataURL('image/jpeg', 0.8);
-        applyDataUrl(compressedUrl, 'image/jpeg');
-      };
-      img.onerror = () => {
-        applyDataUrl(rawDataUrl, file.type || 'image/png');
-      };
-      img.src = rawDataUrl;
-    };
-    reader.readAsDataURL(file);
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
     const clipboardItems = e.clipboardData?.items;
     if (!clipboardItems) return;
+    const pastedFiles: File[] = [];
     for (let i = 0; i < clipboardItems.length; i += 1) {
       const item = clipboardItems[i];
       if (item.type.startsWith('image/')) {
         const file = item.getAsFile();
-        if (file) {
-          handleImageFile(file);
-          e.preventDefault();
-          return;
-        }
+        if (file) pastedFiles.push(file);
       }
+    }
+    if (pastedFiles.length === 0) return;
+
+    e.preventDefault();
+    if (mode === 'batch') {
+      void batchPanelRef.current?.addFiles(pastedFiles);
+    } else if (pastedFiles.length > 1) {
+      setMode('batch');
+      setTimeout(() => {
+        void batchPanelRef.current?.addFiles(pastedFiles);
+      }, 0);
+    } else {
+      void handleImageFile(pastedFiles[0]);
     }
   };
 
@@ -218,6 +195,7 @@ export default function CaptureModal({
     setParsedEngine(null);
     setError(null);
     setStep('input');
+    batchPanelRef.current?.reset();
     onClose();
   };
 
@@ -294,7 +272,11 @@ export default function CaptureModal({
       className="fixed inset-0 z-50 flex justify-end bg-[#0F172A]/40"
       onPaste={handlePaste}
     >
-      <div className="relative flex h-full w-full max-w-2xl flex-col border-l border-[#E2E8F0] bg-white">
+      <div
+        className={`relative flex h-full w-full flex-col border-l border-[#E2E8F0] bg-white transition-all ${
+          mode === 'batch' ? 'max-w-3xl' : 'max-w-2xl'
+        }`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#E2E8F0] px-6 py-4">
           <div>
@@ -302,7 +284,7 @@ export default function CaptureModal({
               收录竞品 / 更新报价
             </h2>
             <p className="mt-0.5 text-xs text-[#64748B]">
-              支持直接粘贴小红书或闲鱼商品文案，或按 Ctrl/Cmd+V 粘贴商品截图由 AI 自动解析入库
+              支持单条图文解析、最多 10 张截图批量识别入库，或更新已有竞品最新报价
               {activeAiLabel && (
                 <>
                   {' '}
@@ -334,7 +316,7 @@ export default function CaptureModal({
         </div>
 
         {/* Mode selector */}
-        <div className="flex items-center justify-between gap-4 border-b border-[#E2E8F0] bg-[#F8FAFC] px-6 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC] px-6 py-3">
           <div className="inline-flex items-center gap-1 rounded-lg bg-[#E2E8F0]/70 p-1">
             <button
               type="button"
@@ -346,6 +328,17 @@ export default function CaptureModal({
               }`}
             >
               收录为新竞品
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('batch')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                mode === 'batch'
+                  ? 'bg-white text-[#0F172A] shadow-xs'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              批量截图入库
             </button>
             <button
               type="button"
@@ -361,16 +354,41 @@ export default function CaptureModal({
             </button>
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-[#64748B]">
-            <span className={step === 'input' ? 'font-semibold text-[#0F172A]' : ''}>
-              1. 粘贴图文/截图
-            </span>
-            <span aria-hidden="true">/</span>
-            <span className={step === 'review' ? 'font-semibold text-[#0F172A]' : ''}>
-              2. 核对并入库
-            </span>
-          </div>
+          {mode !== 'batch' ? (
+            <div className="flex items-center gap-2 text-xs text-[#64748B]">
+              <span className={step === 'input' ? 'font-semibold text-[#0F172A]' : ''}>
+                1. 粘贴图文/截图
+              </span>
+              <span aria-hidden="true">/</span>
+              <span className={step === 'review' ? 'font-semibold text-[#0F172A]' : ''}>
+                2. 核对并入库
+              </span>
+            </div>
+          ) : (
+            <div className="text-xs text-[#64748B]">
+              1. 批量选图 / 粘贴 <span aria-hidden="true">/</span> 2. AI 队列解析{' '}
+              <span aria-hidden="true">/</span> 3. 一键入库
+            </div>
+          )}
         </div>
+
+        {mode === 'batch' ? (
+          <div className="min-h-0 flex-1">
+            <BatchCapturePanel
+              ref={batchPanelRef}
+              activeAiLabel={activeAiLabel}
+              onBatchItemsCreated={(created, alerts) => {
+                if (onBatchItemsCreated) {
+                  onBatchItemsCreated(created, alerts);
+                } else {
+                  created.forEach((it, idx) => onItemCreated(it, alerts[idx] || null));
+                }
+              }}
+              onClose={handleResetAndClose}
+            />
+          </div>
+        ) : (
+          <>
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-6 py-5">
@@ -437,8 +455,17 @@ export default function CaptureModal({
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => {
                       e.preventDefault();
-                      const file = e.dataTransfer.files?.[0];
-                      if (file) handleImageFile(file);
+                      const droppedFiles = e.dataTransfer.files;
+                      if (!droppedFiles || droppedFiles.length === 0) return;
+                      if (mode === 'new' && droppedFiles.length > 1) {
+                        const filesArr = Array.from(droppedFiles);
+                        setMode('batch');
+                        setTimeout(() => {
+                          void batchPanelRef.current?.addFiles(filesArr);
+                        }, 0);
+                        return;
+                      }
+                      void handleImageFile(droppedFiles[0]);
                     }}
                     onClick={() => fileInputRef.current?.click()}
                     className="flex cursor-pointer flex-col items-center justify-center rounded-md border border-dashed border-[#CBD5E1] bg-[#F8FAFC] px-4 py-7 text-center transition-colors hover:border-[#2563EB] hover:bg-[#EFF6FF]/40"
@@ -848,6 +875,8 @@ export default function CaptureModal({
             </>
           )}
         </div>
+          </>
+        )}
       </div>
     </div>
   );
