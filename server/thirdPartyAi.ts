@@ -18,6 +18,22 @@ export interface ActiveThirdPartyAiConfig {
   apiKey: string;
 }
 
+export class ThirdPartyVisionUnsupportedError extends GeminiUpstreamError {
+  constructor(message: string) {
+    super(message, 400);
+    this.name = 'ThirdPartyVisionUnsupportedError';
+  }
+}
+
+export function isKnownTextOnlyThirdPartyModel(cfg: ActiveThirdPartyAiConfig): boolean {
+  const model = cfg.model.trim().toLowerCase();
+  // Classic text-only DeepSeek models do not accept image_url; newer models (e.g. deepseek-flash) try direct vision first and auto-fallback on 400
+  if (/^deepseek-(chat|reasoner|coder|v3|r1)/i.test(model) && !model.includes('vl')) {
+    return true;
+  }
+  return false;
+}
+
 type ChatMessageContent =
   | string
   | Array<
@@ -50,18 +66,34 @@ async function callOpenAiCompatibleChat(
   const safeBaseUrl = await assertSafeOutboundAiUrl(cfg.baseUrl);
   const endpoint = `${safeBaseUrl}/chat/completions`;
   const startedAt = Date.now();
-  const timeoutMs = options.timeoutMs ?? 45000;
+  const timeoutMs = options.timeoutMs ?? 120000;
+  const lowerModel = cfg.model.trim().toLowerCase();
+  const lowerUrl = safeBaseUrl.toLowerCase();
 
-  const sendRequest = async (useJsonResponseFormat: boolean) => {
+  // Reasoning / Kimi K2-K3 models often enforce default temperature or slow thinking unless disabled
+  const isFixedTempModel = /kimi-k[23]|reasoner|^o[134](-|$)/i.test(lowerModel);
+  const isMoonshotKimiThinking =
+    lowerUrl.includes('moonshot.cn') && /kimi-k[23]/i.test(lowerModel);
+
+  const sendRequest = async (opts: {
+    useJsonResponseFormat: boolean;
+    includeTemperature: boolean;
+    disableThinking: boolean;
+  }) => {
     const body: Record<string, unknown> = {
       model: cfg.model.trim(),
       messages,
-      temperature: 0.2,
     };
+    if (opts.includeTemperature) {
+      body.temperature = 0.2;
+    }
+    if (opts.disableThinking) {
+      body.thinking = { type: 'disabled' };
+    }
     if (options.maxTokens) {
       body.max_tokens = options.maxTokens;
     }
-    if (useJsonResponseFormat) {
+    if (opts.useJsonResponseFormat) {
       body.response_format = { type: 'json_object' };
     }
 
@@ -81,20 +113,36 @@ async function callOpenAiCompatibleChat(
   };
 
   let response: { status: number; ok: boolean; rawText: string };
+  let useJsonResponseFormat = options.expectJson;
+  let includeTemperature = !isFixedTempModel;
+  let disableThinking = isMoonshotKimiThinking;
   try {
-    response = await sendRequest(options.expectJson);
-    // Some OpenAI-compatible gateways reject response_format=json_object with 400; retry once without it
-    if (!response.ok && options.expectJson && response.status === 400) {
+    response = await sendRequest({ useJsonResponseFormat, includeTemperature, disableThinking });
+    // Retry if the provider rejects optional compatibility parameters with HTTP 400
+    for (let retry = 0; retry < 3 && !response.ok && response.status === 400; retry += 1) {
       const lower = response.rawText.toLowerCase();
-      if (lower.includes('response_format') || lower.includes('json_object')) {
-        response = await sendRequest(false);
+      let changed = false;
+      if (disableThinking && /thinking|unknown field|unrecognized|extra_forbidden|invalid.*param/i.test(lower)) {
+        disableThinking = false;
+        changed = true;
       }
+      if (includeTemperature && /temperature/.test(lower)) {
+        includeTemperature = false;
+        changed = true;
+      }
+      if (useJsonResponseFormat && /response_format|json_object/.test(lower)) {
+        useJsonResponseFormat = false;
+        changed = true;
+      }
+      if (!changed) break;
+      response = await sendRequest({ useJsonResponseFormat, includeTemperature, disableThinking });
     }
   } catch (err) {
     const msg = (err as Error)?.message || '';
-    if (msg.includes('abort') || msg.includes('timeout')) {
+    const errName = (err as Error)?.name || '';
+    if (/abort|timeout/i.test(msg) || /TimeoutError|AbortError/i.test(errName)) {
       throw new GeminiUpstreamError(
-        `第三方 AI 接口响应超时（${Math.round(timeoutMs / 1000)}秒），请检查接口地址、网络连通性或模型响应速度。`,
+        `第三方 AI 接口响应超时（已等待 ${Math.round(timeoutMs / 1000)} 秒），若当前使用慢速推理/Pro 模型，建议切换至更快模型（如 kimi-k2-turbo-preview、deepseek-chat、gpt-4o-mini）后重试。`,
         504
       );
     }
@@ -105,46 +153,49 @@ async function callOpenAiCompatibleChat(
   }
 
   if (!response.ok) {
-    let providerMessage = '';
-    try {
-      const parsed = JSON.parse(response.rawText) as {
-        error?: { message?: string };
-        message?: string;
-      };
-      providerMessage = parsed?.error?.message || parsed?.message || '';
-    } catch {
-      providerMessage = response.rawText.slice(0, 180);
-    }
+    const providerMessage = parseProviderErrorMessage(response.rawText);
 
     if (response.status === 401 || response.status === 403) {
       throw new GeminiUpstreamError(
-        `第三方 AI 密钥鉴权失败（${response.status}），请检查 API Key 是否正确或已过期。`,
+        `第三方 AI 密钥鉴权失败（${response.status}）${providerMessage ? `：${providerMessage.slice(0, 220)}` : '，请检查 API Key 是否正确或已过期。'}`,
         response.status
       );
     }
     if (response.status === 429) {
       throw new GeminiUpstreamError(
-        `第三方 AI 接口触发限流或余额不足（429）${providerMessage ? `：${providerMessage}` : ''}`,
+        `第三方 AI 接口触发限流或余额不足（429）${providerMessage ? `：${providerMessage.slice(0, 220)}` : ''}`,
         429
       );
     }
-    if (/model.*not.*exist|invalid.*model|does not exist|model_not_found/i.test(providerMessage)) {
-      throw new GeminiUpstreamError(
-        `第三方接口提示模型「${cfg.model}」不存在或无访问权限（${response.status}），请检查模型名称（如 DeepSeek 常用 deepseek-chat，OpenAI 常用 gpt-4o-mini）。`,
-        400
-      );
-    }
+    // Check image/vision rejection BEFORE model-not-found so automatic Vision-OCR handoff triggers properly
     if (
       options.hasImage &&
-      /image|vision|multimodal|content.*array|unsupported/i.test(providerMessage)
+      /image|vision|multimodal|content.*array|unsupported|deserialize|expected text|unknown variant|did not match any variant|ChatCompletionRequestContent|invalid.*content/i.test(
+        providerMessage
+      )
     ) {
+      throw new ThirdPartyVisionUnsupportedError(
+        `当前配置的第三方模型「${cfg.model}」不支持图片/截图识别（${providerMessage.slice(0, 180)}），请切换为多模态视觉模型或改为粘贴纯文本解析。`
+      );
+    }
+    const isModelNotFound =
+      !/image|vision|multimodal|temperature|response_format|json_object|content/i.test(
+        providerMessage
+      ) &&
+      (/\b(model_not_found|invalid_model|no such model)\b/i.test(providerMessage) ||
+        /\bmodel\b[^.,;\n]{0,60}\b(does not exist|not exist|not found|unavailable)\b/i.test(
+          providerMessage
+        ) ||
+        /模型不存在|无权访问.*模型/.test(providerMessage));
+
+    if (isModelNotFound) {
       throw new GeminiUpstreamError(
-        `当前配置的第三方模型「${cfg.model}」不支持图片/截图识别，请切换为多模态视觉模型（如 gpt-4o-mini、qwen-vl-max、Qwen/Qwen2.5-VL-72B-Instruct），或改为粘贴纯文本解析。`,
+        `第三方接口提示模型「${cfg.model}」不存在或无访问权限（${response.status}）${providerMessage ? `：${providerMessage.slice(0, 220)}` : ''}`,
         400
       );
     }
     throw new GeminiUpstreamError(
-      `第三方 AI 返回错误（${response.status}）${providerMessage ? `：${providerMessage.slice(0, 180)}` : ''}`,
+      `第三方 AI 返回错误（${response.status}）${providerMessage ? `：${providerMessage.slice(0, 220)}` : ''}`,
       response.status >= 400 && response.status < 600 ? response.status : 502
     );
   }
@@ -259,11 +310,15 @@ export async function testThirdPartyAiConnection(
         availableModelsCount = list.length;
         const requestedModel = cfg.model.trim();
         if (requestedModel) {
-          const matched = list.some(
-            (id) => id === requestedModel || id.endsWith(`/${requestedModel}`)
-          );
-          if (matched) {
+          const exactMatch = list.includes(requestedModel);
+          const suffixMatch = !exactMatch
+            ? list.find((id) => id.endsWith(`/${requestedModel}`))
+            : undefined;
+          if (exactMatch) {
             replyPreview = `已检测到可用模型共 ${list.length} 个，且包含「${requestedModel}」`;
+          } else if (suffixMatch) {
+            replyPreview = `已检测到可用模型共 ${list.length} 个`;
+            modelWarning = `接口返回的完整模型 ID 为「${suffixMatch}」（带前缀），建议将模型名称改为完整的「${suffixMatch}」以免调用报错。`;
           } else {
             const sample = list.slice(0, 4).join('、');
             modelWarning = `接口连接正常，但模型列表中未找到「${requestedModel}」（常见可用模型示例：${sample}），请确认模型名称拼写。`;
@@ -353,14 +408,15 @@ export async function parseListingWithThirdParty(
   "serviceTiers": [{ "name": "档位名", "price": 数字, "scope": "范围说明" }],
   "description": "尽量完整保留或还原的商品详细描述原文",
   "copyBreakdown": {
-    "painHooks": ["痛点钩子1", "痛点钩子2"],
-    "deliveryGuarantees": ["交付与保障承诺1"],
-    "antiDisputeClauses": ["防扯皮/边界条款1"],
-    "conversionTriggers": ["促单转化点1"],
-    "differentiationGap": "针对「最后一公里远程部署排错」的差异化反超切入点"
+    "painHooks": ["精炼痛点钩子（1-3条）"],
+    "deliveryGuarantees": ["交付与保障承诺（1-3条）"],
+    "antiDisputeClauses": ["防扯皮/边界条款（1-2条）"],
+    "conversionTriggers": ["促单转化点（1-2条）"],
+    "differentiationGap": "1句简明差异化反超切入点"
   }
 }
 
+要求：输出精炼准确，直接返回合法 JSON，不要多余解释。
 补充信息：
 原始链接：${input.sourceUrl || '未提供'}
 粘贴文本：

@@ -27,14 +27,17 @@ import {
 import {
   GeminiUpstreamError,
   analyzeCompetitorCopy,
+  extractTextFromImageWithGemini,
   generateMyListingCopy,
   generatePriceDecisionAdvice,
   parseListingWithGemini,
 } from './server/gemini.ts';
 import {
+  ThirdPartyVisionUnsupportedError,
   analyzeCompetitorCopyWithThirdParty,
   generateMyListingCopyWithThirdParty,
   generatePriceDecisionAdviceWithThirdParty,
+  isKnownTextOnlyThirdPartyModel,
   parseListingWithThirdParty,
   testThirdPartyAiConnection,
 } from './server/thirdPartyAi.ts';
@@ -45,6 +48,10 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '25mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
 
   // ---------- Store / Bootstrap ----------
   app.get('/api/store', requireAuth, async (req: AuthRequest, res) => {
@@ -323,25 +330,67 @@ async function startServer() {
         return;
       }
       const thirdPartyCfg = await getActiveThirdPartyAiConfig(req.user!.uid);
-      const parsed = thirdPartyCfg
-        ? await parseListingWithThirdParty(thirdPartyCfg, {
-            rawText,
-            sourceUrl,
-            imageBase64,
-            imageMimeType,
-          })
-        : await parseListingWithGemini({
-            rawText,
-            sourceUrl,
-            imageBase64,
-            imageMimeType,
-          });
-      res.json({
-        parsed,
-        engine: thirdPartyCfg
-          ? `${thirdPartyCfg.providerName} (${thirdPartyCfg.model})`
-          : '内置默认引擎',
-      });
+      const hasImage = Boolean(imageBase64 && imageMimeType);
+
+      if (!thirdPartyCfg) {
+        const parsed = await parseListingWithGemini({
+          rawText,
+          sourceUrl,
+          imageBase64,
+          imageMimeType,
+        });
+        res.json({ parsed, engine: '内置默认引擎' });
+        return;
+      }
+
+      const runOcrThenThirdParty = async () => {
+        const ocrText = await extractTextFromImageWithGemini({
+          imageBase64,
+          imageMimeType,
+        });
+        const mergedText = [
+          rawText?.trim() ? `【用户补充粘贴文本】\n${rawText.trim()}` : '',
+          `【截图视觉识别文本】\n${ocrText}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const parsed = await parseListingWithThirdParty(thirdPartyCfg, {
+          rawText: mergedText,
+          sourceUrl,
+        });
+        return {
+          parsed,
+          engine: `${thirdPartyCfg.providerName} (${thirdPartyCfg.model}) · 截图提字后交由第三方解析`,
+        };
+      };
+
+      // Text-only models (e.g. DeepSeek) cannot accept image_url directly; extract screenshot text first then hand off to third-party AI
+      if (hasImage && isKnownTextOnlyThirdPartyModel(thirdPartyCfg)) {
+        const result = await runOcrThenThirdParty();
+        res.json(result);
+        return;
+      }
+
+      try {
+        const parsed = await parseListingWithThirdParty(thirdPartyCfg, {
+          rawText,
+          sourceUrl,
+          imageBase64,
+          imageMimeType,
+        });
+        res.json({
+          parsed,
+          engine: `${thirdPartyCfg.providerName} (${thirdPartyCfg.model})`,
+        });
+      } catch (err) {
+        if (hasImage && err instanceof ThirdPartyVisionUnsupportedError) {
+          const result = await runOcrThenThirdParty();
+          res.json(result);
+          return;
+        }
+        throw err;
+      }
     } catch (err) {
       console.error('[AI parse-listing error]', (err as Error).message);
       const status = err instanceof GeminiUpstreamError ? err.statusCode : 500;
@@ -426,6 +475,13 @@ async function startServer() {
         error: (err as Error).message || 'AI 生成辅助决策建议失败，请稍后重试',
       });
     }
+  });
+
+  // Ensure unmatched /api/* routes return JSON 404 instead of falling through to SPA HTML
+  app.use('/api', (req: express.Request, res: express.Response) => {
+    res.status(404).json({
+      error: `未找到接口 ${req.method} ${req.originalUrl}，请确认已发布最新服务端代码。`,
+    });
   });
 
   // Ensure /api/* always returns JSON on malformed body / payload-too-large / unhandled errors

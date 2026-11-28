@@ -162,6 +162,41 @@ async function generateContentWithRetry(
   throw toFriendlyGeminiError(lastErr);
 }
 
+export async function extractTextFromImageWithGemini(input: {
+  imageBase64: string;
+  imageMimeType: string;
+}): Promise<string> {
+  const ai = getClient();
+  const response = await generateContentWithRetry(ai, {
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: input.imageMimeType,
+            data: input.imageBase64,
+          },
+        },
+        {
+          text: `请忠实提取这张小红书或闲鱼商品截图中的全部可见文字与关键界面信息，不要省略，不要编造。
+请按以下结构简明输出纯文本：
+- 平台特征：（判断是闲鱼还是小红书及依据）
+- 卖家昵称与状态：
+- 标价与运费/原价：
+- 想要/浏览/收藏/销量数据：
+- 商品标题与完整正文描述（逐条保留）：
+- SKU / 套餐档位（如有）：`,
+        },
+      ],
+    },
+  });
+
+  const text = (response.text ?? '').trim();
+  if (!text) {
+    throw new GeminiUpstreamError('未能从截图中识别到有效文字，请上传更清晰的商品截图。', 422);
+  }
+  return text;
+}
+
 export async function parseListingWithGemini(input: {
   rawText?: string;
   sourceUrl?: string;

@@ -68,7 +68,7 @@ const PROVIDER_PRESETS: ProviderPreset[] = [
     providerName: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
     model: 'deepseek-chat',
-    visionNote: '适合纯文本解析、文案拆解与上架生成（不支持直接识图）',
+    visionNote: '官方常用 deepseek-chat / deepseek-reasoner；上传截图时会自动先由内置视觉提字，再交由 DeepSeek 解析',
   },
   {
     id: 'custom',

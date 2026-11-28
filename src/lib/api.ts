@@ -108,13 +108,35 @@ export function sendBrowserNotification(title: string, body: string): boolean {
   }
 }
 
-async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
+async function waitForServerReady(maxWaitMs = 18000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    try {
+      const probe = await fetch('/api/health', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const ct = probe.headers.get('content-type') || '';
+      if (probe.ok && ct.includes('application/json')) {
+        return true;
+      }
+    } catch {
+      // Server still booting
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  return false;
+}
+
+async function apiFetch<T>(url: string, options?: RequestInit, allowBootRetry = true): Promise<T> {
   const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
   const authHeaders: Record<string, string> = token
     ? { Authorization: `Bearer ${token}` }
     : {};
 
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
       ...authHeaders,
@@ -138,8 +160,27 @@ async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
   if (!data) {
     const contentType = res.headers.get('content-type') || 'unknown';
     if (contentType.includes('text/html')) {
+      const titleMatch = text.match(/<title[^>]*>([^<]+)<\/title>/i);
+      const htmlTitle = titleMatch ? titleMatch[1].trim() : '';
+      const isStartingServer =
+        /starting server|booting|waking up/i.test(htmlTitle) ||
+        /starting server/i.test(text.slice(0, 1500));
+
+      if (isStartingServer && allowBootRetry) {
+        const ready = await waitForServerReady(18000);
+        if (ready) {
+          return apiFetch<T>(url, options, false);
+        }
+        throw new Error('预览服务正在冷启动恢复中，请等待 3–5 秒后再点击重试。');
+      }
+
+      if (res.redirected) {
+        throw new Error(
+          `当前预览/访问会话已过期，接口请求被代理重定向至网页${htmlTitle ? `（${htmlTitle}）` : ''}，请直接刷新浏览器页面后重试。`
+        );
+      }
       throw new Error(
-        `服务端返回了网页而非接口数据（HTTP ${res.status}），可能是预览会话过期或尚未重新发布最新服务，请刷新页面或重新发布应用后重试。`
+        `服务端返回了网页而非接口数据（HTTP ${res.status}${htmlTitle ? ` · ${htmlTitle}` : ''}），可能是预览会话过期或尚未重新发布最新服务，请刷新页面或重新发布应用后重试。`
       );
     }
     throw new Error(
