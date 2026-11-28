@@ -1,5 +1,5 @@
 import { initializeApp, type FirebaseOptions } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
 
 const localConfigModules = import.meta.glob<{ default: FirebaseOptions }>(
   '../../firebase-applet-config.json',
@@ -17,6 +17,16 @@ const firebaseConfig: FirebaseOptions = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID || localConfig.appId,
 };
 
-const app = initializeApp(firebaseConfig);
-export const auth = getAuth(app);
+let authInstance: Auth | null = null;
+if (firebaseConfig.apiKey && firebaseConfig.projectId) {
+  try {
+    const app = initializeApp(firebaseConfig);
+    authInstance = getAuth(app);
+  } catch (err) {
+    console.warn('[firebase] client initialization skipped:', err);
+  }
+}
+
+export const auth = authInstance;
+export const isFirebaseAuthAvailable = Boolean(authInstance);
 export const googleAuthProvider = new GoogleAuthProvider();

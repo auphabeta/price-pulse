@@ -1,10 +1,17 @@
 import type { Request, Response, NextFunction } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { getOrCreateUser } from '../db/repository.ts';
+import { isLocalSessionToken, verifyLocalSessionToken } from '../../server/localAuth.ts';
+
+export interface AuthenticatedUser {
+  uid: string;
+  email?: string;
+  displayName?: string;
+  authProvider: 'firebase' | 'local';
+}
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: AuthenticatedUser;
 }
 
 export const requireAuth = async (
@@ -14,7 +21,7 @@ export const requireAuth = async (
 ) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: '请先使用 Google 账号登录后再访问云端数据' });
+    res.status(401).json({ error: '请先登录后再访问云端数据' });
     return;
   }
 
@@ -24,9 +31,36 @@ export const requireAuth = async (
     return;
   }
 
+  if (isLocalSessionToken(token)) {
+    const localUser = verifyLocalSessionToken(token);
+    if (!localUser) {
+      res.status(401).json({ error: '本地登录会话已失效，请重新登录' });
+      return;
+    }
+    try {
+      await getOrCreateUser(localUser.uid, localUser.username);
+      req.user = {
+        uid: localUser.uid,
+        email: localUser.username,
+        displayName: localUser.displayName,
+        authProvider: 'local',
+      };
+      next();
+    } catch (error) {
+      console.error('Error hydrating local user:', error);
+      res.status(500).json({ error: '读取账号信息失败，请稍后重试' });
+    }
+    return;
+  }
+
   try {
     const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
+    req.user = {
+      uid: decodedToken.uid,
+      email: decodedToken.email,
+      displayName: decodedToken.name,
+      authProvider: 'firebase',
+    };
     await getOrCreateUser(decodedToken.uid, decodedToken.email || '');
     next();
   } catch (error) {

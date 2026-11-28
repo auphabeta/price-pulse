@@ -14,6 +14,7 @@ import type {
   StoreData,
 } from '../types';
 import { auth } from './firebase';
+import { getLocalBearerToken, type LocalAuthSession } from './localAuth';
 
 export const SERVICE_CATEGORIES: ServiceCategory[] = [
   'FastGPT',
@@ -130,7 +131,8 @@ async function waitForServerReady(maxWaitMs = 18000): Promise<boolean> {
 }
 
 async function apiFetch<T>(url: string, options?: RequestInit, allowBootRetry = true): Promise<T> {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+  const localToken = getLocalBearerToken();
+  const token = localToken || (auth?.currentUser ? await auth.currentUser.getIdToken() : null);
   const authHeaders: Record<string, string> = token
     ? { Authorization: `Bearer ${token}` }
     : {};
@@ -191,6 +193,18 @@ async function apiFetch<T>(url: string, options?: RequestInit, allowBootRetry = 
 }
 
 export const api = {
+  registerLocal: (payload: { username: string; password: string; displayName?: string }) =>
+    apiFetch<LocalAuthSession>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  loginLocal: (payload: { username: string; password: string }) =>
+    apiFetch<LocalAuthSession>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   getStore: () => apiFetch<StoreData>('/api/store'),
 
   importStore: (payload: StoreData) =>

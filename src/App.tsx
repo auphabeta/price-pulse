@@ -24,6 +24,12 @@ import type {
 } from './types';
 import { api, platformLabel, sendBrowserNotification } from './lib/api';
 import { auth } from './lib/firebase';
+import {
+  clearLocalSession,
+  getLocalSession,
+  subscribeLocalSession,
+  type LocalAuthSession,
+} from './lib/localAuth';
 import AuthGate from './components/AuthGate';
 import RadarView from './components/RadarView';
 import CopyLibraryView from './components/CopyLibraryView';
@@ -44,8 +50,25 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; subtitle: string; icon: 
 ];
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [localSession, setLocalSessionState] = useState<LocalAuthSession | null>(() =>
+    getLocalSession()
+  );
+  const [authReady, setAuthReady] = useState(() => !auth);
+
+  const activeUser = localSession
+    ? {
+        uid: localSession.user.uid,
+        label: localSession.user.displayName || localSession.user.username,
+        provider: 'local' as const,
+      }
+    : firebaseUser
+      ? {
+          uid: firebaseUser.uid,
+          label: firebaseUser.email || firebaseUser.displayName || '已登录用户',
+          provider: 'firebase' as const,
+        }
+      : null;
 
   const [section, setSection] = useState<NavSection>('radar');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -77,16 +100,40 @@ export default function App() {
   }, [toast]);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      if (!firebaseUser) {
+    return subscribeLocalSession((next) => {
+      setLocalSessionState(next);
+      if (!next && !auth?.currentUser) {
         setStore({ items: [], alerts: [], drafts: [] });
         setAiConfig(null);
         setSelectedItemId(null);
       }
     });
-    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!auth) {
+      setAuthReady(true);
+      return;
+    }
+    // Never hang indefinitely on login check if Google endpoints are unreachable in mainland networks
+    const fallbackTimer = setTimeout(() => {
+      setAuthReady(true);
+    }, 1500);
+
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      clearTimeout(fallbackTimer);
+      setFirebaseUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser && !getLocalSession()) {
+        setStore({ items: [], alerts: [], drafts: [] });
+        setAiConfig(null);
+        setSelectedItemId(null);
+      }
+    });
+    return () => {
+      clearTimeout(fallbackTimer);
+      unsubscribe();
+    };
   }, []);
 
   const loadData = async () => {
@@ -111,10 +158,22 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (authReady && user) {
+    if (authReady && activeUser) {
       loadData();
     }
-  }, [authReady, user]);
+  }, [authReady, activeUser?.uid]);
+
+  const handleSignOut = async () => {
+    if (localSession) {
+      clearLocalSession();
+    }
+    if (auth && firebaseUser) {
+      await signOut(auth).catch(() => {});
+    }
+    setStore({ items: [], alerts: [], drafts: [] });
+    setAiConfig(null);
+    setSelectedItemId(null);
+  };
 
   const handleAlertTriggered = (triggeredAlert: PriceAlertEvent | null) => {
     if (!triggeredAlert) return;
@@ -396,14 +455,14 @@ export default function App() {
             )}
           </div>
         )}
-        {user && (
+        {activeUser && (
           <div className="flex items-center justify-between gap-2 border-t border-[#E2E8F0] pt-2.5 text-xs">
-            <span className="truncate text-[#475569]" title={user.email || ''}>
-              {user.email || '已登录用户'}
+            <span className="truncate text-[#475569]" title={activeUser.label}>
+              {activeUser.label}
             </span>
             <button
               type="button"
-              onClick={() => signOut(auth)}
+              onClick={() => void handleSignOut()}
               className="inline-flex shrink-0 items-center gap-1 text-[#64748B] hover:text-[#0F172A] whitespace-nowrap"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -415,7 +474,7 @@ export default function App() {
     </div>
   );
 
-  if (!authReady) {
+  if (!authReady && !activeUser) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] text-sm text-[#64748B]">
         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -424,7 +483,7 @@ export default function App() {
     );
   }
 
-  if (!user) {
+  if (!activeUser) {
     return <AuthGate />;
   }
 

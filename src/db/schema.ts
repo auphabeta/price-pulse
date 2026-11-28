@@ -105,6 +105,18 @@ export const aiProviderConfigs = pgTable('ai_provider_configs', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const localAccounts = pgTable('local_accounts', {
+  username: text('username').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull()
+    .unique(),
+  displayName: text('display_name').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ one, many }) => ({
   competitorItems: many(competitorItems),
   priceAlerts: many(priceAlerts),
@@ -112,6 +124,10 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   aiProviderConfig: one(aiProviderConfigs, {
     fields: [users.uid],
     references: [aiProviderConfigs.userUid],
+  }),
+  localAccount: one(localAccounts, {
+    fields: [users.uid],
+    references: [localAccounts.userUid],
   }),
 }));
 
@@ -152,6 +168,13 @@ export const listingDraftsRelations = relations(listingDrafts, ({ one }) => ({
 export const aiProviderConfigsRelations = relations(aiProviderConfigs, ({ one }) => ({
   user: one(users, {
     fields: [aiProviderConfigs.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const localAccountsRelations = relations(localAccounts, ({ one }) => ({
+  user: one(users, {
+    fields: [localAccounts.userUid],
     references: [users.uid],
   }),
 }));

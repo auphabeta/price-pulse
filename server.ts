@@ -42,6 +42,12 @@ import {
   testThirdPartyAiConnection,
 } from './server/thirdPartyAi.ts';
 import { normalizeAndValidateAiBaseUrl } from './server/urlGuard.ts';
+import {
+  LocalAuthError,
+  checkAuthRateLimit,
+  loginLocalAccount,
+  registerLocalAccount,
+} from './server/localAuth.ts';
 
 async function startServer() {
   const app = express();
@@ -51,6 +57,54 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // ---------- Simple Account Auth (No Google / Firebase Network Required) ----------
+  const resolveClientIp = (req: express.Request) =>
+    String(req.headers['x-forwarded-for'] || req.ip || 'unknown')
+      .split(',')[0]
+      .trim();
+
+  app.post('/api/auth/register', async (req, res) => {
+    try {
+      if (!checkAuthRateLimit(resolveClientIp(req))) {
+        res.status(429).json({ error: '操作过于频繁，请稍后再试' });
+        return;
+      }
+      const { username, password, displayName } = req.body ?? {};
+      const session = await registerLocalAccount({ username, password, displayName });
+      res.status(201).json(session);
+    } catch (err) {
+      if (err instanceof LocalAuthError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('[Local auth register error]', (err as Error).message);
+      res.status(500).json({ error: '注册账号失败，请稍后重试' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      if (!checkAuthRateLimit(resolveClientIp(req))) {
+        res.status(429).json({ error: '登录尝试过于频繁，请 10 分钟后再试' });
+        return;
+      }
+      const { username, password } = req.body ?? {};
+      const session = await loginLocalAccount({ username, password });
+      res.json(session);
+    } catch (err) {
+      if (err instanceof LocalAuthError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('[Local auth login error]', (err as Error).message);
+      res.status(500).json({ error: '登录失败，请稍后重试' });
+    }
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
+    res.json({ user: req.user });
   });
 
   // ---------- Store / Bootstrap ----------
