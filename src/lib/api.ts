@@ -3,8 +3,17 @@ import type {
   AiProviderTestResult,
   CompetitorItem,
   CopyBreakdown,
+  MonitorAccountPublic,
+  MonitorHit,
+  MonitorIngestItemInput,
+  MonitorIngestResult,
+  MonitorOverviewData,
+  MonitorTask,
+  MonitorTaskDraft,
   MyListingDraft,
   MyServiceTier,
+  NotificationChannelPublic,
+  NotificationChannelType,
   ParsedListingResult,
   Platform,
   PriceAlertEvent,
@@ -12,6 +21,7 @@ import type {
   ServiceCategory,
   ServiceTier,
   StoreData,
+  WebhookTokenPublic,
 } from '../types';
 import { auth } from './firebase';
 import { getLocalBearerToken, type LocalAuthSession } from './localAuth';
@@ -360,5 +370,157 @@ export const api = {
   deleteAiConfig: () =>
     apiFetch<{ config: AiProviderConfigPublic }>('/api/ai-config', {
       method: 'DELETE',
+    }),
+
+  // ---------- Goofish Auto-Monitor ----------
+  getMonitorOverview: () => apiFetch<MonitorOverviewData>('/api/monitor/overview'),
+
+  aiDraftMonitorTask: (prompt: string) =>
+    apiFetch<{ draft: MonitorTaskDraft }>('/api/monitor/tasks/ai-draft', {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    }),
+
+  createMonitorTask: (payload: {
+    name: string;
+    naturalPrompt?: string;
+    keyword: string;
+    category: ServiceCategory;
+    minPrice?: number;
+    maxPrice?: number;
+    region?: string;
+    freeShippingOnly?: boolean;
+    excludeKeywords?: string[];
+    aiCriteria?: string;
+    autoImportScore?: number;
+    intervalMinutes?: number;
+    enabled?: boolean;
+  }) =>
+    apiFetch<{ task: MonitorTask }>('/api/monitor/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMonitorTask: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      keyword: string;
+      category: ServiceCategory;
+      minPrice: number | null;
+      maxPrice: number | null;
+      region: string;
+      freeShippingOnly: boolean;
+      excludeKeywords: string[];
+      aiCriteria: string;
+      autoImportScore: number;
+      intervalMinutes: number;
+      enabled: boolean;
+    }>
+  ) =>
+    apiFetch<{ task: MonitorTask }>(`/api/monitor/tasks/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteMonitorTask: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/monitor/tasks/${id}`, {
+      method: 'DELETE',
+    }),
+
+  runMonitorTask: (id: string) =>
+    apiFetch<{ ok: boolean; message: string; ingestResult?: MonitorIngestResult }>(
+      `/api/monitor/tasks/${id}/run`,
+      { method: 'POST' }
+    ),
+
+  testIngestMonitorTask: (
+    id: string,
+    payload: { items: MonitorIngestItemInput[]; runAi?: boolean; sendNotifications?: boolean }
+  ) =>
+    apiFetch<{ result: MonitorIngestResult }>(`/api/monitor/tasks/${id}/ingest-test`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  importMonitorHit: (hitId: string) =>
+    apiFetch<{
+      item: CompetitorItem;
+      triggeredAlert: PriceAlertEvent | null;
+      hit: MonitorHit | null;
+    }>(`/api/monitor/hits/${hitId}/import`, { method: 'POST' }),
+
+  updateMonitorHitStatus: (hitId: string, status: 'new' | 'ignored') =>
+    apiFetch<{ hit: MonitorHit }>(`/api/monitor/hits/${hitId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
+
+  deleteMonitorHit: (hitId: string) =>
+    apiFetch<{ ok: boolean }>(`/api/monitor/hits/${hitId}`, {
+      method: 'DELETE',
+    }),
+
+  createMonitorAccount: (payload: { label: string; cookieRaw: string; proxyUrl?: string }) =>
+    apiFetch<{ account: MonitorAccountPublic }>('/api/monitor/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMonitorAccount: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/monitor/accounts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  rotateMonitorWebhookToken: () =>
+    apiFetch<{ token: string; meta: WebhookTokenPublic }>('/api/monitor/webhook-token/rotate', {
+      method: 'POST',
+    }),
+
+  // ---------- Multi-Channel Notification Channels ----------
+  getNotificationChannels: () =>
+    apiFetch<{ channels: NotificationChannelPublic[] }>('/api/notifications/channels'),
+
+  createNotificationChannel: (payload: {
+    type: NotificationChannelType;
+    name: string;
+    targetUrl: string;
+    secret?: string;
+    enabled?: boolean;
+    notifyOnPriceDrop?: boolean;
+    notifyOnMonitorHit?: boolean;
+  }) =>
+    apiFetch<{ channel: NotificationChannelPublic }>('/api/notifications/channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateNotificationChannel: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      targetUrl: string;
+      secret: string;
+      enabled: boolean;
+      notifyOnPriceDrop: boolean;
+      notifyOnMonitorHit: boolean;
+    }>
+  ) =>
+    apiFetch<{ channel: NotificationChannelPublic }>(`/api/notifications/channels/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteNotificationChannel: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/notifications/channels/${id}`, {
+      method: 'DELETE',
+    }),
+
+  testNotificationChannel: (id: string) =>
+    apiFetch<{
+      delivery: { ok: boolean; httpStatus?: number; message: string };
+      channels: NotificationChannelPublic[];
+    }>(`/api/notifications/channels/${id}/test`, {
+      method: 'POST',
     }),
 };

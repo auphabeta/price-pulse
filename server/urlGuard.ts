@@ -133,3 +133,78 @@ export async function assertSafeOutboundAiUrl(baseUrl: string): Promise<string> 
 
   return normalized;
 }
+
+export function normalizeAndValidateWebhookUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('请填写推送目标地址（Webhook URL 或 Bark 地址）。');
+  }
+  if (trimmed.length > 1024) {
+    throw new Error('推送地址过长，请检查后重试。');
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('推送地址格式无效，请输入完整的 HTTPS 地址。');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('出于安全要求，外部推送地址仅支持 HTTPS 协议。');
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error('推送地址不能包含嵌入的用户名或密码。');
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname ||
+    BLOCKED_HOSTNAMES.has(hostname) ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new Error('不允许向本地或内网保留域名发送通知。');
+  }
+
+  const unwrappedHost = hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1)
+    : hostname;
+
+  if (net.isIP(unwrappedHost) && isBlockedIp(unwrappedHost)) {
+    throw new Error('不允许向内网、回环或保留 IP 发送通知。');
+  }
+
+  return parsed.toString();
+}
+
+export async function assertSafeOutboundWebhookUrl(rawUrl: string): Promise<string> {
+  const normalized = normalizeAndValidateWebhookUrl(rawUrl);
+  const parsed = new URL(normalized);
+  const host = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+    ? parsed.hostname.slice(1, -1)
+    : parsed.hostname;
+
+  if (net.isIP(host)) {
+    if (isBlockedIp(host)) {
+      throw new Error('目标地址解析为受限网络地址，推送已被拒绝。');
+    }
+    return normalized;
+  }
+
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error(`无法解析推送域名「${host}」，请检查地址是否正确。`);
+  }
+
+  if (!addresses.length || addresses.some((entry) => isBlockedIp(entry.address))) {
+    throw new Error('推送域名解析指向受限或内网地址，请求已被拒绝。');
+  }
+
+  return normalized;
+}
+

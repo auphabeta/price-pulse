@@ -11,6 +11,7 @@ import {
   Menu,
   Plus,
   Radar,
+  Radio,
   Trash2,
   Upload,
   X,
@@ -32,6 +33,7 @@ import {
 } from './lib/localAuth';
 import AuthGate from './components/AuthGate';
 import RadarView from './components/RadarView';
+import MonitorView from './components/MonitorView';
 import CopyLibraryView from './components/CopyLibraryView';
 import AlertsView from './components/AlertsView';
 import WorkbenchView from './components/WorkbenchView';
@@ -39,12 +41,13 @@ import AiConfigView from './components/AiConfigView';
 import CaptureModal from './components/CaptureModal';
 import ItemDetailDrawer from './components/ItemDetailDrawer';
 
-type NavSection = 'radar' | 'copy' | 'alerts' | 'workbench' | 'ai-settings';
+type NavSection = 'radar' | 'monitor' | 'copy' | 'alerts' | 'workbench' | 'ai-settings';
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; subtitle: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'radar', label: '价格雷达总览', subtitle: '竞品波动追踪与打卡', icon: Radar },
+  { id: 'monitor', label: '自动盯盘监控', subtitle: 'AI 筛选与自动追价', icon: Radio },
   { id: 'copy', label: '竞品文案拆解', subtitle: '原文阅读与并排对比', icon: FileText },
-  { id: 'alerts', label: '降价提醒中心', subtitle: '阈值规则与桌面通知', icon: Bell },
+  { id: 'alerts', label: '降价提醒中心', subtitle: '阈值规则与外部推送', icon: Bell },
   { id: 'workbench', label: '我的上架工坊', subtitle: '远程排错定价与文案', icon: Layers },
   { id: 'ai-settings', label: 'AI 接入配置', subtitle: '第三方模型地址与加密密钥', icon: KeyRound },
 ];
@@ -226,6 +229,35 @@ export default function App() {
       ...prev,
       items: prev.items.map((i) => (i.id === updated.id ? updated : i)),
     }));
+  };
+
+  const handleMonitorItemsSynced = (
+    syncedItems: CompetitorItem[],
+    triggeredAlerts: PriceAlertEvent[]
+  ) => {
+    if (syncedItems.length === 0 && triggeredAlerts.length === 0) return;
+    setStore((prev) => {
+      const byId = new Map(syncedItems.map((it) => [it.id, it]));
+      const existingIds = new Set(prev.items.map((it) => it.id));
+      const updatedExisting = prev.items.map((it) => byId.get(it.id) || it);
+      const brandNew = syncedItems.filter((it) => !existingIds.has(it.id));
+
+      const existingAlertIds = new Set(prev.alerts.map((a) => a.id));
+      const newAlerts = triggeredAlerts.filter((a) => !existingAlertIds.has(a.id));
+
+      return {
+        ...prev,
+        items: [...brandNew, ...updatedExisting],
+        alerts: newAlerts.length > 0 ? [...newAlerts, ...prev.alerts] : prev.alerts,
+      };
+    });
+    if (triggeredAlerts.length > 0) {
+      const first = triggeredAlerts[0];
+      sendBrowserNotification(
+        `价脉雷达 · 自动盯盘触发降价提醒`,
+        `${first.itemTitle}：¥${first.previousPrice} → ¥${first.newPrice}`
+      );
+    }
   };
 
   const handlePriceUpdated = (updated: CompetitorItem, triggeredAlert: PriceAlertEvent | null) => {
@@ -634,6 +666,26 @@ export default function App() {
                 setCaptureOpen(true);
               }}
               onGoToAlerts={() => setSection('alerts')}
+            />
+          ) : section === 'monitor' ? (
+            <MonitorView
+              alerts={store.alerts}
+              activeAiLabel={
+                aiConfig?.enabled
+                  ? `${aiConfig.providerName || '第三方 AI'} (${aiConfig.model})`
+                  : '内置默认引擎'
+              }
+              onItemImported={handleItemCreated}
+              onItemsBatchSynced={handleMonitorItemsSynced}
+              onSendItemToWorkbench={(itemId) => {
+                setWorkbenchRefIds([itemId]);
+                setSection('workbench');
+              }}
+              onOpenItem={(itemId) => {
+                setSelectedItemId(itemId);
+              }}
+              onGoToAlerts={() => setSection('alerts')}
+              onNotify={showToast}
             />
           ) : section === 'copy' ? (
             <CopyLibraryView

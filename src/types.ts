@@ -19,7 +19,7 @@ export interface PricePoint {
   price: number;
   recordedAt: string; // ISO date string
   note?: string;
-  source: 'manual' | 'ai_capture' | 'seed';
+  source: 'manual' | 'ai_capture' | 'seed' | 'monitor';
 }
 
 export interface CopyBreakdown {
@@ -155,5 +155,145 @@ export interface AiProviderTestResult {
   availableModelsCount?: number;
   modelWarning?: string;
 }
+
+// ---------- Goofish Auto-Monitor & Multi-Channel Notifications ----------
+
+export type MonitorHitVerdict = 'recommended' | 'filtered' | 'pending';
+export type MonitorHitStatus = 'new' | 'imported' | 'ignored' | 'price_updated';
+
+export interface MonitorTask {
+  id: string;
+  name: string;
+  naturalPrompt: string;
+  keyword: string;
+  category: ServiceCategory;
+  minPrice?: number;
+  maxPrice?: number;
+  region?: string;
+  freeShippingOnly: boolean;
+  excludeKeywords: string[];
+  aiCriteria: string;
+  autoImportScore: number; // 0 means disabled; >= 60 means auto-import when AI score >= threshold
+  intervalMinutes: number;
+  enabled: boolean;
+  lastRunAt: string | null;
+  lastRunSummary: string;
+  totalHits: number;
+  recommendedHits: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MonitorTaskDraft {
+  name: string;
+  keyword: string;
+  category: ServiceCategory;
+  minPrice?: number;
+  maxPrice?: number;
+  region?: string;
+  freeShippingOnly: boolean;
+  excludeKeywords: string[];
+  aiCriteria: string;
+  autoImportScore: number;
+  intervalMinutes: number;
+}
+
+export interface MonitorHit {
+  id: string;
+  taskId: string;
+  taskName?: string;
+  externalId: string;
+  platform: Platform;
+  title: string;
+  sellerName: string;
+  price: number;
+  originalPrice?: number;
+  region?: string;
+  salesSignal?: string;
+  sourceUrl: string;
+  description: string;
+  aiScore: number;
+  aiVerdict: MonitorHitVerdict;
+  aiReason: string;
+  aiTip: string;
+  status: MonitorHitStatus;
+  linkedItemId?: string | null;
+  capturedAt: string;
+}
+
+export interface MonitorAccountPublic {
+  id: string;
+  label: string;
+  cookieMasked: string;
+  proxyUrlMasked: string;
+  status: 'active' | 'unverified' | 'expired';
+  lastCheckedAt: string | null;
+  updatedAt: string;
+}
+
+export type NotificationChannelType = 'wecom' | 'dingtalk' | 'feishu' | 'bark' | 'webhook';
+
+export interface NotificationChannelPublic {
+  id: string;
+  type: NotificationChannelType;
+  name: string;
+  targetMasked: string;
+  hasSecret: boolean;
+  enabled: boolean;
+  notifyOnPriceDrop: boolean;
+  notifyOnMonitorHit: boolean;
+  lastStatus: 'idle' | 'ok' | 'error';
+  lastError: string;
+  lastSentAt: string | null;
+  updatedAt: string;
+}
+
+export interface WebhookTokenPublic {
+  hasToken: boolean;
+  tokenPrefix: string;
+  lastUsedAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface PlaywrightCapabilityStatus {
+  enabledByEnv: boolean;
+  playwrightInstalled: boolean;
+  ready: boolean;
+  message: string;
+}
+
+export interface MonitorOverviewData {
+  tasks: MonitorTask[];
+  hits: MonitorHit[];
+  accounts: MonitorAccountPublic[];
+  webhookToken: WebhookTokenPublic;
+  playwright: PlaywrightCapabilityStatus;
+}
+
+export interface MonitorIngestItemInput {
+  externalId?: string;
+  platform?: Platform;
+  title: string;
+  sellerName?: string;
+  price: number;
+  originalPrice?: number;
+  region?: string;
+  salesSignal?: string;
+  sourceUrl?: string;
+  description?: string;
+  freeShipping?: boolean;
+}
+
+export interface MonitorIngestResult {
+  processed: number;
+  recommended: number;
+  filtered: number;
+  priceUpdatedItems: CompetitorItem[];
+  autoImportedItems: CompetitorItem[];
+  triggeredAlerts: PriceAlertEvent[];
+  hits: MonitorHit[];
+  notificationsSent: number;
+}
+
 
 

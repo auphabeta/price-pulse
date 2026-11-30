@@ -430,3 +430,24 @@ pool.query('UPDATE local_accounts SET password_hash = \$1, updated_at = NOW() WH
 - [ ] 已异地备份 `.env` 中的 `AI_KEY_ENCRYPTION_SECRET` 与 `SQL_PASSWORD`。
 - [ ] HTTPS 证书已开启自动续期（`sudo certbot renew --dry-run` 验证通过）。
 - [ ] 已手动运行一次 `/usr/local/bin/backup-price-pulse.sh` 确认 `/var/backups/price-pulse/` 正常生成 `.sql.gz` 文件。
+
+### 5.6 可选：开启服务端 Playwright 定时自动巡检（自动盯盘模块）
+
+「自动盯盘监控」默认采用 **Webhook + 浏览器油猴脚本 / 本地 Node 代理** 混合采集模式，无需服务器安装浏览器即可运行。若你希望在国内云服务器上直接定时抓取闲鱼网页版，可按以下 3 步开启可选的 Playwright 引擎：
+
+```bash
+cd /opt/price-pulse
+# 1. 安装 Playwright 及无头 Chromium 与系统依赖
+sudo -u www-data npm install playwright
+sudo npx playwright install chromium
+sudo npx playwright install-deps chromium
+
+# 2. 在 .env 中开启开关
+echo 'ENABLE_PLAYWRIGHT_MONITOR="true"' | sudo tee -a /opt/price-pulse/.env
+
+# 3. 重启服务
+sudo systemctl restart price-pulse
+```
+
+随后在前端 **「自动盯盘监控 → 凭据与采集接入」** 中录入加密的闲鱼网页版 Cookie，并在 **「降价提醒中心 → 外部消息推送通道」** 配置企业微信、钉钉、飞书或 Bark 即可实现 24 小时无人值守巡检与推送。
+

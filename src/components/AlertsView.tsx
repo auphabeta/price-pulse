@@ -20,6 +20,7 @@ import {
   requestBrowserNotificationPermission,
   sendBrowserNotification,
 } from '../lib/api';
+import NotificationChannelsPanel from './NotificationChannelsPanel';
 
 interface AlertsViewProps {
   items: CompetitorItem[];
@@ -242,6 +243,9 @@ export default function AlertsView({
           </button>
         </div>
       </div>
+
+      {/* Multi-Channel External Notification Webhooks */}
+      <NotificationChannelsPanel onNotify={onTriggerTestToast} />
 
       {/* Gemini Intelligent Decision Advice Panel */}
       <section className="rounded-md border border-[#E2E8F0] bg-white p-5">

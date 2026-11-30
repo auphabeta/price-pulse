@@ -22,18 +22,24 @@ import {
 
 interface PriceTrendPanelProps {
   items: CompetitorItem[];
+  allItems: CompetitorItem[];
   focusedItemId: string | null;
+  comparedIds: string[];
   onChangeFocusedItem: (id: string) => void;
+  onClearCompared: () => void;
   onOpenDetail: (item: CompetitorItem) => void;
   onOpenCaptureUpdate: (itemId: string) => void;
 }
 
-const SERIES_COLORS = ['#0F172A', '#2563EB', '#16A34A', '#D97706', '#7C3AED'];
+const SERIES_COLORS = ['#0F172A', '#2563EB', '#16A34A', '#D97706', '#7C3AED', '#0891B2'];
 
 export default function PriceTrendPanel({
   items,
+  allItems,
   focusedItemId,
+  comparedIds,
   onChangeFocusedItem,
+  onClearCompared,
   onOpenDetail,
   onOpenCaptureUpdate,
 }: PriceTrendPanelProps) {
@@ -51,6 +57,14 @@ export default function PriceTrendPanel({
       onChangeFocusedItem(activeItem.id);
     }
   }, [activeItem, focusedItemId, onChangeFocusedItem]);
+
+  // Automatically jump into multi-item overlay mode when user toggles "显示对比"
+  useEffect(() => {
+    if (comparedIds.length > 0 && allItems.length >= 2) {
+      setChartMode('compare');
+      setHiddenCompareIds([]);
+    }
+  }, [comparedIds, allItems.length]);
 
   const cutoffMs = useMemo(() => {
     if (rangeDays === 'all') return 0;
@@ -72,8 +86,52 @@ export default function PriceTrendPanel({
     }));
   }, [activeItem, cutoffMs]);
 
-  // Multi-item comparison dataset (up to 5 items)
-  const compareItems = useMemo(() => items.slice(0, 5), [items]);
+  // Multi-item comparison dataset: honor user's "显示对比" selections first
+  const { compareItems, compareDescription } = useMemo(() => {
+    const selected = comparedIds
+      .map((id) => allItems.find((it) => it.id === id))
+      .filter((it): it is CompetitorItem => Boolean(it));
+
+    if (selected.length >= 2) {
+      return {
+        compareItems: selected.slice(0, 6),
+        compareDescription: `已按列表「显示对比」开关叠加 ${Math.min(selected.length, 6)} 款竞品走势，点击下方图例可显隐单条曲线`,
+      };
+    }
+
+    if (selected.length === 1) {
+      const base = selected[0];
+      const sameCategory = allItems.filter(
+        (it) => it.id !== base.id && it.category === base.category
+      );
+      if (sameCategory.length > 0) {
+        const list = [base, ...sameCategory.slice(0, 4)];
+        return {
+          compareItems: list,
+          compareDescription: `已自动叠加同赛道「${base.category}」共 ${list.length} 款竞品价格走势，继续开启其他商品开关可自由增删`,
+        };
+      }
+      const nearestPeers = allItems
+        .filter((it) => it.id !== base.id)
+        .sort(
+          (a, b) =>
+            Math.abs(a.currentPrice - base.currentPrice) -
+            Math.abs(b.currentPrice - base.currentPrice)
+        )
+        .slice(0, 3);
+      const list = [base, ...nearestPeers];
+      return {
+        compareItems: list,
+        compareDescription: `「${base.category}」赛道当前仅 1 款，已自动叠加 ${nearestPeers.length} 款相近价位竞品作市场热度参照`,
+      };
+    }
+
+    const fallback = items.slice(0, 5);
+    return {
+      compareItems: fallback,
+      compareDescription: `同屏叠加展示当前筛选结果前 ${fallback.length} 款竞品的价格变化轨迹，或开启下方商品「显示对比」自定义组合`,
+    };
+  }, [comparedIds, allItems, items]);
 
   const compareChartData = useMemo(() => {
     const dateBuckets = new Map<string, Record<string, string | number>>();
@@ -98,6 +156,16 @@ export default function PriceTrendPanel({
       String(a.dayKey).localeCompare(String(b.dayKey))
     );
   }, [compareItems, cutoffMs]);
+
+  const compareStats = useMemo(() => {
+    const visible = compareItems.filter((it) => !hiddenCompareIds.includes(it.id));
+    if (!visible.length) return { avg: 0, min: 0, dropping: 0, total: 0 };
+    const prices = visible.map((it) => it.currentPrice);
+    const avg = Math.round(prices.reduce((a, b) => a + b, 0) / prices.length);
+    const min = Math.min(...prices);
+    const dropping = visible.filter((it) => calcItemPriceStats(it).changeAmount < 0).length;
+    return { avg, min, dropping, total: visible.length };
+  }, [compareItems, hiddenCompareIds]);
 
   if (!activeItem) return null;
 
@@ -141,7 +209,7 @@ export default function PriceTrendPanel({
               </button>
               <button
                 type="button"
-                disabled={items.length < 2}
+                disabled={allItems.length < 2}
                 onClick={() => setChartMode('compare')}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors disabled:opacity-40 ${
                   chartMode === 'compare'
@@ -149,7 +217,7 @@ export default function PriceTrendPanel({
                     : 'text-[#475569] hover:text-[#0F172A]'
                 }`}
               >
-                多品同屏对比
+                多品同屏对比{comparedIds.length > 0 ? ` (${comparedIds.length})` : ''}
               </button>
             </div>
 
@@ -204,11 +272,45 @@ export default function PriceTrendPanel({
               </div>
             </div>
           ) : (
-            <p className="mt-2.5 text-xs text-[#64748B]">
-              同屏叠加展示当前筛选结果前 {compareItems.length} 款竞品的价格变化轨迹，点击下方图例可显隐单条曲线
-            </p>
+            <p className="mt-2.5 text-xs text-[#64748B]">{compareDescription}</p>
           )}
         </div>
+
+        {/* Compare-mode market heat summary & reset */}
+        {chartMode === 'compare' && (
+          <div className="flex flex-wrap items-center gap-5 shrink-0">
+            <div className="flex items-center gap-4 text-right font-mono tabular-nums">
+              <div>
+                <div className="font-sans text-[11px] text-[#64748B]">对比均价</div>
+                <div className="text-base font-semibold text-[#0F172A]">
+                  {compareStats.total ? `¥${compareStats.avg}` : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="font-sans text-[11px] text-[#64748B]">区间最低</div>
+                <div className="text-sm font-semibold text-[#16A34A]">
+                  {compareStats.total ? `¥${compareStats.min}` : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="font-sans text-[11px] text-[#64748B]">降价占比</div>
+                <div className="text-xs font-medium text-[#334155]">
+                  {compareStats.dropping} / {compareStats.total} 款
+                </div>
+              </div>
+            </div>
+
+            {comparedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearCompared}
+                className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#334155] hover:bg-[#F8FAFC] whitespace-nowrap"
+              >
+                清空已选对比
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Single-item live metrics & actions */}
         {chartMode === 'single' && (
@@ -431,12 +533,15 @@ export default function PriceTrendPanel({
                   className="h-2.5 w-2.5 shrink-0 rounded-xs"
                   style={{ backgroundColor: color }}
                 />
-                <span className="max-w-[220px] truncate text-[#334155]">
+                <span className="max-w-[200px] truncate text-[#334155]">
                   [{platformLabel(it.platform)}] {it.title}
                 </span>
                 <span className="font-mono font-medium tabular-nums text-[#0F172A]">
                   ¥{it.currentPrice}
                 </span>
+                {it.salesSignal && (
+                  <span className="text-[11px] text-[#64748B]">· {it.salesSignal}</span>
+                )}
               </button>
             );
           })}

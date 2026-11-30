@@ -2,6 +2,7 @@ import { relations } from 'drizzle-orm';
 import {
   boolean,
   doublePrecision,
+  integer,
   jsonb,
   pgTable,
   text,
@@ -117,10 +118,111 @@ export const localAccounts = pgTable('local_accounts', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const monitorTasks = pgTable('monitor_tasks', {
+  id: text('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  name: text('name').notNull(),
+  naturalPrompt: text('natural_prompt').notNull().default(''),
+  keyword: text('keyword').notNull(),
+  category: text('category').notNull().default('综合远程排错'),
+  minPrice: doublePrecision('min_price'),
+  maxPrice: doublePrecision('max_price'),
+  region: text('region').notNull().default(''),
+  freeShippingOnly: boolean('free_shipping_only').notNull().default(false),
+  excludeKeywords: jsonb('exclude_keywords').$type<string[]>().notNull().default([]),
+  aiCriteria: text('ai_criteria').notNull().default(''),
+  autoImportScore: integer('auto_import_score').notNull().default(0),
+  intervalMinutes: integer('interval_minutes').notNull().default(30),
+  enabled: boolean('enabled').notNull().default(true),
+  lastRunAt: timestamp('last_run_at'),
+  lastRunSummary: text('last_run_summary').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const monitorHits = pgTable('monitor_hits', {
+  id: text('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  taskId: text('task_id')
+    .references(() => monitorTasks.id, { onDelete: 'cascade' })
+    .notNull(),
+  externalId: text('external_id').notNull(),
+  platform: text('platform').notNull().default('xianyu'),
+  title: text('title').notNull(),
+  sellerName: text('seller_name').notNull().default('未知卖家'),
+  price: doublePrecision('price').notNull(),
+  originalPrice: doublePrecision('original_price'),
+  region: text('region').notNull().default(''),
+  salesSignal: text('sales_signal').notNull().default(''),
+  sourceUrl: text('source_url').notNull().default(''),
+  description: text('description').notNull().default(''),
+  aiScore: integer('ai_score').notNull().default(0),
+  aiVerdict: text('ai_verdict').notNull().default('pending'),
+  aiReason: text('ai_reason').notNull().default(''),
+  aiTip: text('ai_tip').notNull().default(''),
+  status: text('status').notNull().default('new'),
+  linkedItemId: text('linked_item_id').references(() => competitorItems.id, {
+    onDelete: 'set null',
+  }),
+  capturedAt: timestamp('captured_at').defaultNow().notNull(),
+});
+
+export const monitorAccounts = pgTable('monitor_accounts', {
+  id: text('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  label: text('label').notNull(),
+  encryptedCookie: text('encrypted_cookie').notNull(),
+  cookieMasked: text('cookie_masked').notNull().default(''),
+  encryptedProxyUrl: text('encrypted_proxy_url').notNull().default(''),
+  proxyUrlMasked: text('proxy_url_masked').notNull().default(''),
+  status: text('status').notNull().default('unverified'),
+  lastCheckedAt: timestamp('last_checked_at'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const notificationChannels = pgTable('notification_channels', {
+  id: text('id').primaryKey(),
+  userUid: text('user_uid')
+    .references(() => users.uid, { onDelete: 'cascade' })
+    .notNull(),
+  type: text('type').notNull(),
+  name: text('name').notNull(),
+  encryptedTarget: text('encrypted_target').notNull(),
+  targetMasked: text('target_masked').notNull().default(''),
+  encryptedSecret: text('encrypted_secret').notNull().default(''),
+  enabled: boolean('enabled').notNull().default(true),
+  notifyOnPriceDrop: boolean('notify_on_price_drop').notNull().default(true),
+  notifyOnMonitorHit: boolean('notify_on_monitor_hit').notNull().default(true),
+  lastStatus: text('last_status').notNull().default('idle'),
+  lastError: text('last_error').notNull().default(''),
+  lastSentAt: timestamp('last_sent_at'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const webhookIngestTokens = pgTable('webhook_ingest_tokens', {
+  userUid: text('user_uid')
+    .primaryKey()
+    .references(() => users.uid, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull().unique(),
+  tokenPrefix: text('token_prefix').notNull(),
+  lastUsedAt: timestamp('last_used_at'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ one, many }) => ({
   competitorItems: many(competitorItems),
   priceAlerts: many(priceAlerts),
   listingDrafts: many(listingDrafts),
+  monitorTasks: many(monitorTasks),
+  monitorHits: many(monitorHits),
+  monitorAccounts: many(monitorAccounts),
+  notificationChannels: many(notificationChannels),
   aiProviderConfig: one(aiProviderConfigs, {
     fields: [users.uid],
     references: [aiProviderConfigs.userUid],
@@ -128,6 +230,10 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   localAccount: one(localAccounts, {
     fields: [users.uid],
     references: [localAccounts.userUid],
+  }),
+  webhookIngestToken: one(webhookIngestTokens, {
+    fields: [users.uid],
+    references: [webhookIngestTokens.userUid],
   }),
 }));
 
@@ -175,6 +281,50 @@ export const aiProviderConfigsRelations = relations(aiProviderConfigs, ({ one })
 export const localAccountsRelations = relations(localAccounts, ({ one }) => ({
   user: one(users, {
     fields: [localAccounts.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const monitorTasksRelations = relations(monitorTasks, ({ one, many }) => ({
+  user: one(users, {
+    fields: [monitorTasks.userUid],
+    references: [users.uid],
+  }),
+  hits: many(monitorHits),
+}));
+
+export const monitorHitsRelations = relations(monitorHits, ({ one }) => ({
+  user: one(users, {
+    fields: [monitorHits.userUid],
+    references: [users.uid],
+  }),
+  task: one(monitorTasks, {
+    fields: [monitorHits.taskId],
+    references: [monitorTasks.id],
+  }),
+  linkedItem: one(competitorItems, {
+    fields: [monitorHits.linkedItemId],
+    references: [competitorItems.id],
+  }),
+}));
+
+export const monitorAccountsRelations = relations(monitorAccounts, ({ one }) => ({
+  user: one(users, {
+    fields: [monitorAccounts.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const notificationChannelsRelations = relations(notificationChannels, ({ one }) => ({
+  user: one(users, {
+    fields: [notificationChannels.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const webhookIngestTokensRelations = relations(webhookIngestTokens, ({ one }) => ({
+  user: one(users, {
+    fields: [webhookIngestTokens.userUid],
     references: [users.uid],
   }),
 }));

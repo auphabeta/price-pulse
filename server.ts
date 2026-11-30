@@ -2,7 +2,12 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
-import type { MyListingDraft, StoreData } from './src/types.ts';
+import type {
+  MonitorIngestItemInput,
+  MyListingDraft,
+  NotificationChannelType,
+  StoreData,
+} from './src/types.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
   addUserPriceSnapshot,
@@ -25,6 +30,28 @@ import {
   upsertUserDraft,
 } from './src/db/repository.ts';
 import {
+  createUserMonitorAccount,
+  createUserMonitorTask,
+  createUserNotificationChannel,
+  deleteUserMonitorAccount,
+  deleteUserMonitorHit,
+  deleteUserMonitorTask,
+  deleteUserNotificationChannel,
+  getDecryptedNotificationChannelById,
+  getUserMonitorHitById,
+  getUserMonitorTaskById,
+  getUserWebhookTokenPublic,
+  listUserMonitorAccounts,
+  listUserMonitorHits,
+  listUserMonitorTasks,
+  listUserNotificationChannels,
+  resolveUserByWebhookToken,
+  rotateUserWebhookToken,
+  updateMonitorHitStatus,
+  updateUserMonitorTask,
+  updateUserNotificationChannel,
+} from './src/db/monitorRepository.ts';
+import {
   GeminiUpstreamError,
   analyzeCompetitorCopy,
   extractTextFromImageWithGemini,
@@ -41,13 +68,25 @@ import {
   parseListingWithThirdParty,
   testThirdPartyAiConnection,
 } from './server/thirdPartyAi.ts';
-import { normalizeAndValidateAiBaseUrl } from './server/urlGuard.ts';
+import { normalizeAndValidateAiBaseUrl, normalizeAndValidateWebhookUrl } from './server/urlGuard.ts';
 import {
   LocalAuthError,
   checkAuthRateLimit,
   loginLocalAccount,
   registerLocalAccount,
 } from './server/localAuth.ts';
+import { draftMonitorTaskFromNaturalLanguage } from './server/monitorAi.ts';
+import {
+  checkWebhookIngestRateLimit,
+  getPlaywrightCapability,
+  ingestListingsForTask,
+  runPlaywrightTaskCrawl,
+  startMonitorScheduler,
+} from './server/monitorEngine.ts';
+import {
+  dispatchUserNotifications,
+  sendSingleChannelNotification,
+} from './server/notifier.ts';
 
 async function startServer() {
   const app = express();
@@ -180,6 +219,20 @@ async function startServer() {
         initialNote: body.initialNote || '首次收录报价',
       });
 
+      if (result.triggeredAlert) {
+        void dispatchUserNotifications(req.user!.uid, 'price_drop', {
+          event: 'price_drop',
+          title: `竞品降价预警 · ¥${result.triggeredAlert.previousPrice} → ¥${result.triggeredAlert.newPrice}`,
+          summary: result.triggeredAlert.itemTitle,
+          details: [
+            `平台：${result.triggeredAlert.platform === 'xiaohongshu' ? '小红书' : '闲鱼'}`,
+            `触发原因：${result.triggeredAlert.reason}`,
+            `目标提醒价：¥${result.triggeredAlert.targetPrice}`,
+          ],
+          linkUrl: result.item.sourceUrl || undefined,
+        }).catch(() => {});
+      }
+
       res.status(201).json(result);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || '新增监控商品失败' });
@@ -230,6 +283,19 @@ async function startServer() {
       if (!result) {
         res.status(404).json({ error: '未找到指定商品' });
         return;
+      }
+      if (result.triggeredAlert) {
+        void dispatchUserNotifications(req.user!.uid, 'price_drop', {
+          event: 'price_drop',
+          title: `竞品降价预警 · ¥${result.triggeredAlert.previousPrice} → ¥${result.triggeredAlert.newPrice}`,
+          summary: result.triggeredAlert.itemTitle,
+          details: [
+            `平台：${result.triggeredAlert.platform === 'xiaohongshu' ? '小红书' : '闲鱼'}`,
+            `触发原因：${result.triggeredAlert.reason}`,
+            `目标提醒价：¥${result.triggeredAlert.targetPrice}`,
+          ],
+          linkUrl: result.item.sourceUrl || undefined,
+        }).catch(() => {});
       }
       res.json(result);
     } catch (err) {
@@ -531,6 +597,465 @@ async function startServer() {
     }
   });
 
+  // ---------- Goofish Auto-Monitor Routes ----------
+  app.get('/api/monitor/overview', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const [tasks, hits, accounts, webhookToken, playwright] = await Promise.all([
+        listUserMonitorTasks(uid),
+        listUserMonitorHits(uid, 80),
+        listUserMonitorAccounts(uid),
+        getUserWebhookTokenPublic(uid),
+        getPlaywrightCapability(),
+      ]);
+      res.json({ tasks, hits, accounts, webhookToken, playwright });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '加载自动盯盘数据失败' });
+    }
+  });
+
+  app.post('/api/monitor/tasks/ai-draft', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const naturalPrompt = String(req.body?.prompt || '').trim();
+      const thirdPartyCfg = await getActiveThirdPartyAiConfig(req.user!.uid);
+      const draft = await draftMonitorTaskFromNaturalLanguage(naturalPrompt, thirdPartyCfg);
+      res.json({ draft });
+    } catch (err) {
+      const status = err instanceof GeminiUpstreamError ? err.statusCode : 500;
+      res.status(status).json({ error: (err as Error).message || 'AI 生成监控任务失败' });
+    }
+  });
+
+  app.post('/api/monitor/tasks', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const name = String(body.name || '').trim();
+      const keyword = String(body.keyword || '').trim();
+      if (!name || !keyword) {
+        res.status(400).json({ error: '请填写任务名称和闲鱼搜索关键词' });
+        return;
+      }
+      const task = await createUserMonitorTask(req.user!.uid, {
+        name,
+        naturalPrompt: body.naturalPrompt,
+        keyword,
+        category: body.category,
+        minPrice: body.minPrice !== undefined && body.minPrice !== '' ? Number(body.minPrice) : undefined,
+        maxPrice: body.maxPrice !== undefined && body.maxPrice !== '' ? Number(body.maxPrice) : undefined,
+        region: body.region,
+        freeShippingOnly: Boolean(body.freeShippingOnly),
+        excludeKeywords: Array.isArray(body.excludeKeywords) ? body.excludeKeywords : [],
+        aiCriteria: body.aiCriteria,
+        autoImportScore: Number(body.autoImportScore) || 0,
+        intervalMinutes: Number(body.intervalMinutes) || 30,
+        enabled: body.enabled !== false,
+      });
+      res.status(201).json({ task });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '创建监控任务失败' });
+    }
+  });
+
+  app.patch('/api/monitor/tasks/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const patch: Record<string, unknown> = {};
+      if (body.name !== undefined) patch.name = String(body.name);
+      if (body.keyword !== undefined) patch.keyword = String(body.keyword);
+      if (body.category !== undefined) patch.category = body.category;
+      if (body.minPrice !== undefined) {
+        patch.minPrice = body.minPrice === '' || body.minPrice === null ? null : Number(body.minPrice);
+      }
+      if (body.maxPrice !== undefined) {
+        patch.maxPrice = body.maxPrice === '' || body.maxPrice === null ? null : Number(body.maxPrice);
+      }
+      if (body.region !== undefined) patch.region = String(body.region);
+      if (body.freeShippingOnly !== undefined) patch.freeShippingOnly = Boolean(body.freeShippingOnly);
+      if (body.excludeKeywords !== undefined && Array.isArray(body.excludeKeywords)) {
+        patch.excludeKeywords = body.excludeKeywords;
+      }
+      if (body.aiCriteria !== undefined) patch.aiCriteria = String(body.aiCriteria);
+      if (body.autoImportScore !== undefined) patch.autoImportScore = Number(body.autoImportScore) || 0;
+      if (body.intervalMinutes !== undefined) patch.intervalMinutes = Number(body.intervalMinutes) || 30;
+      if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
+
+      const updated = await updateUserMonitorTask(req.user!.uid, req.params.id, patch);
+      if (!updated) {
+        res.status(404).json({ error: '未找到指定监控任务' });
+        return;
+      }
+      res.json({ task: updated });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '更新监控任务失败' });
+    }
+  });
+
+  app.delete('/api/monitor/tasks/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const deleted = await deleteUserMonitorTask(req.user!.uid, req.params.id);
+      if (!deleted) {
+        res.status(404).json({ error: '未找到指定监控任务' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '删除监控任务失败' });
+    }
+  });
+
+  app.post('/api/monitor/tasks/:id/run', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const task = await getUserMonitorTaskById(req.user!.uid, req.params.id);
+      if (!task) {
+        res.status(404).json({ error: '未找到指定监控任务' });
+        return;
+      }
+      const runResult = await runPlaywrightTaskCrawl(req.user!.uid, task);
+      res.json(runResult);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '执行巡检失败' });
+    }
+  });
+
+  app.post('/api/monitor/tasks/:id/ingest-test', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const task = await getUserMonitorTaskById(req.user!.uid, req.params.id);
+      if (!task) {
+        res.status(404).json({ error: '未找到指定监控任务' });
+        return;
+      }
+      const rawItems = Array.isArray(req.body?.items)
+        ? (req.body.items as MonitorIngestItemInput[])
+        : req.body?.item
+          ? [req.body.item as MonitorIngestItemInput]
+          : [];
+      if (rawItems.length === 0) {
+        res.status(400).json({ error: '请提供至少 1 条商品数据进行规则与 AI 过滤测试' });
+        return;
+      }
+      const result = await ingestListingsForTask(req.user!.uid, task, rawItems, {
+        runAi: req.body?.runAi !== false,
+        sendNotifications: Boolean(req.body?.sendNotifications),
+      });
+      res.json({ result });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '执行 AI 过滤实测失败' });
+    }
+  });
+
+  app.post('/api/monitor/hits/:id/import', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const hit = await getUserMonitorHitById(uid, req.params.id);
+      if (!hit) {
+        res.status(404).json({ error: '未找到该发现记录' });
+        return;
+      }
+      const task = await getUserMonitorTaskById(uid, hit.taskId);
+      const targetPrice = Math.max(10, Math.round(hit.price * 0.85));
+      const created = await createUserItem(uid, {
+        platform: hit.platform,
+        title: hit.title,
+        sellerName: hit.sellerName,
+        category: task?.category || '综合远程排错',
+        sourceUrl: hit.sourceUrl,
+        currentPrice: hit.price,
+        originalPrice: hit.originalPrice,
+        salesSignal: hit.salesSignal,
+        serviceTiers: [
+          { name: '基础报价', price: hit.price, scope: hit.description.slice(0, 120) || hit.title },
+        ],
+        description: hit.description || hit.aiReason,
+        alertConfig: {
+          enabled: true,
+          targetPrice,
+          dropPercentThreshold: 15,
+        },
+        source: 'ai_capture',
+        initialNote: `由自动盯盘收件箱导入（AI ${hit.aiScore}分）`,
+      });
+      const updatedHit = await updateMonitorHitStatus(uid, hit.id, 'imported', created.item.id);
+      res.status(201).json({
+        item: created.item,
+        triggeredAlert: created.triggeredAlert,
+        hit: updatedHit,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '导入至价格雷达失败' });
+    }
+  });
+
+  app.patch('/api/monitor/hits/:id/status', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const status = req.body?.status;
+      if (status !== 'new' && status !== 'ignored') {
+        res.status(400).json({ error: '无效的处理状态' });
+        return;
+      }
+      const hit = await updateMonitorHitStatus(req.user!.uid, req.params.id, status);
+      if (!hit) {
+        res.status(404).json({ error: '未找到该发现记录' });
+        return;
+      }
+      res.json({ hit });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '更新状态失败' });
+    }
+  });
+
+  app.delete('/api/monitor/hits/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ok = await deleteUserMonitorHit(req.user!.uid, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: '未找到该发现记录' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '删除发现记录失败' });
+    }
+  });
+
+  app.post('/api/monitor/accounts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const { label, cookieRaw, proxyUrl } = req.body ?? {};
+      const account = await createUserMonitorAccount(req.user!.uid, {
+        label: String(label || '闲鱼监控账号'),
+        cookieRaw: String(cookieRaw || ''),
+        proxyUrl: proxyUrl ? String(proxyUrl) : undefined,
+      });
+      res.status(201).json({ account });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '保存闲鱼凭据失败' });
+    }
+  });
+
+  app.delete('/api/monitor/accounts/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ok = await deleteUserMonitorAccount(req.user!.uid, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: '未找到该账号凭据' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '删除账号凭据失败' });
+    }
+  });
+
+  app.post('/api/monitor/webhook-token/rotate', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const rotated = await rotateUserWebhookToken(req.user!.uid);
+      res.json(rotated);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '生成采集入库 Token 失败' });
+    }
+  });
+
+  // External token-authenticated webhook ingest for local collector / Tampermonkey / ai-goofish-monitor
+  app.post('/api/webhooks/monitor-ingest', async (req, res) => {
+    try {
+      const headerToken = String(req.headers['x-ingest-token'] || '').trim();
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const rawToken = headerToken || bearerToken;
+
+      if (!rawToken) {
+        res.status(401).json({ error: '缺少 X-Ingest-Token 鉴权令牌' });
+        return;
+      }
+      if (!checkWebhookIngestRateLimit(rawToken.slice(0, 24))) {
+        res.status(429).json({ error: '推送频率过高，请稍后重试（每 5 分钟最多 60 次）' });
+        return;
+      }
+
+      const userUid = await resolveUserByWebhookToken(rawToken);
+      if (!userUid) {
+        res.status(401).json({ error: '采集入库令牌无效或已重置' });
+        return;
+      }
+
+      const body = req.body ?? {};
+      const tasks = await listUserMonitorTasks(userUid);
+      let targetTask = body.taskId
+        ? tasks.find((t) => t.id === String(body.taskId))
+        : body.taskName
+          ? tasks.find((t) => t.name === String(body.taskName))
+          : tasks.find((t) => t.enabled) || tasks[0];
+
+      if (!targetTask) {
+        targetTask = await createUserMonitorTask(userUid, {
+          name: String(body.taskName || '外部采集自动任务'),
+          keyword: String(body.keyword || body.item?.title || body.items?.[0]?.title || '闲鱼商品').slice(0, 30),
+          aiCriteria: '识别真实有效商品，过滤引流假低价与无关配件。',
+          intervalMinutes: 30,
+        });
+      }
+
+      // Normalize both our standard format { items: [...] } and ai-goofish-monitor single-item webhook payloads
+      let incoming: MonitorIngestItemInput[] = [];
+      if (Array.isArray(body.items)) {
+        incoming = body.items as MonitorIngestItemInput[];
+      } else if (body.item && typeof body.item === 'object') {
+        incoming = [body.item as MonitorIngestItemInput];
+      } else if (body.title && body.price !== undefined) {
+        incoming = [
+          {
+            externalId: body.id || body.externalId,
+            platform: body.platform === 'xiaohongshu' ? 'xiaohongshu' : 'xianyu',
+            title: String(body.title),
+            sellerName: String(body.seller || body.sellerName || '闲鱼卖家'),
+            price: Number(String(body.price).replace(/[^\d.]/g, '')),
+            region: String(body.region || body.area || ''),
+            salesSignal: String(body.salesSignal || body.wants || ''),
+            sourceUrl: String(body.url || body.sourceUrl || body.link || ''),
+            description: String(body.description || body.desc || ''),
+          },
+        ];
+      }
+
+      if (incoming.length === 0) {
+        res.status(400).json({ error: '请求体中未找到有效的商品列表（需包含 items 或 title + price）' });
+        return;
+      }
+
+      const result = await ingestListingsForTask(userUid, targetTask, incoming, {
+        runAi: body.runAi !== false,
+        sendNotifications: body.sendNotifications !== false,
+      });
+
+      res.json({
+        ok: true,
+        taskId: targetTask.id,
+        taskName: targetTask.name,
+        processed: result.processed,
+        recommended: result.recommended,
+        filtered: result.filtered,
+        priceUpdated: result.priceUpdatedItems.length,
+        autoImported: result.autoImportedItems.length,
+        notificationsSent: result.notificationsSent,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '外部采集入库失败' });
+    }
+  });
+
+  // ---------- Multi-Channel Notification Config Routes ----------
+  const VALID_CHANNEL_TYPES = new Set<NotificationChannelType>([
+    'wecom',
+    'dingtalk',
+    'feishu',
+    'bark',
+    'webhook',
+  ]);
+
+  app.get('/api/notifications/channels', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const channels = await listUserNotificationChannels(req.user!.uid);
+      res.json({ channels });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '加载通知渠道失败' });
+    }
+  });
+
+  app.post('/api/notifications/channels', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const type = String(body.type || '') as NotificationChannelType;
+      const name = String(body.name || '').trim();
+      const targetUrl = String(body.targetUrl || '').trim();
+      if (!VALID_CHANNEL_TYPES.has(type)) {
+        res.status(400).json({ error: '不支持的通知渠道类型' });
+        return;
+      }
+      if (!name || !targetUrl) {
+        res.status(400).json({ error: '请填写渠道名称和推送地址 / Bark Key' });
+        return;
+      }
+      if (type !== 'bark' || /^https?:\/\//i.test(targetUrl)) {
+        normalizeAndValidateWebhookUrl(targetUrl);
+      }
+
+      const channel = await createUserNotificationChannel(req.user!.uid, {
+        type,
+        name,
+        targetUrl,
+        secret: body.secret ? String(body.secret) : undefined,
+        enabled: body.enabled !== false,
+        notifyOnPriceDrop: body.notifyOnPriceDrop !== false,
+        notifyOnMonitorHit: body.notifyOnMonitorHit !== false,
+      });
+      res.status(201).json({ channel });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '创建通知渠道失败' });
+    }
+  });
+
+  app.patch('/api/notifications/channels/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      if (body.targetUrl && String(body.targetUrl).trim()) {
+        const rawTarget = String(body.targetUrl).trim();
+        if (/^https?:\/\//i.test(rawTarget)) {
+          normalizeAndValidateWebhookUrl(rawTarget);
+        }
+      }
+      const updated = await updateUserNotificationChannel(req.user!.uid, req.params.id, {
+        name: body.name !== undefined ? String(body.name) : undefined,
+        targetUrl: body.targetUrl !== undefined ? String(body.targetUrl) : undefined,
+        secret: body.secret !== undefined ? String(body.secret) : undefined,
+        enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+        notifyOnPriceDrop:
+          body.notifyOnPriceDrop !== undefined ? Boolean(body.notifyOnPriceDrop) : undefined,
+        notifyOnMonitorHit:
+          body.notifyOnMonitorHit !== undefined ? Boolean(body.notifyOnMonitorHit) : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: '未找到指定通知渠道' });
+        return;
+      }
+      res.json({ channel: updated });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message || '更新通知渠道失败' });
+    }
+  });
+
+  app.delete('/api/notifications/channels/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const ok = await deleteUserNotificationChannel(req.user!.uid, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: '未找到指定通知渠道' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '删除通知渠道失败' });
+    }
+  });
+
+  app.post('/api/notifications/channels/:id/test', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const channel = await getDecryptedNotificationChannelById(req.user!.uid, req.params.id);
+      if (!channel) {
+        res.status(404).json({ error: '未找到指定通知渠道' });
+        return;
+      }
+      const delivery = await sendSingleChannelNotification(channel, {
+        event: 'test',
+        title: '价脉雷达 · 通知通道连通性测试',
+        summary: `渠道「${channel.name}」配置已生效！`,
+        details: [
+          '当竞品触发降价预警或自动盯盘命中高分闲鱼商品时，消息将通过此渠道实时送达。',
+          `测试时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+        ],
+      });
+      const channels = await listUserNotificationChannels(req.user!.uid);
+      res.json({ delivery, channels });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '发送测试通知失败' });
+    }
+  });
+
   // Ensure unmatched /api/* routes return JSON 404 instead of falling through to SPA HTML
   app.use('/api', (req: express.Request, res: express.Response) => {
     res.status(404).json({
@@ -568,6 +1093,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`价脉雷达服务端已启动: http://0.0.0.0:${PORT}`);
+    startMonitorScheduler();
   });
 }
 
