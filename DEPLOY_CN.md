@@ -16,8 +16,8 @@ Nginx 反向代理（HTTPS + 30MB 截图上传 + 180s 超时）
    ▼
 Node.js 22 服务（Express + 静态前端 dist/，监听 127.0.0.1:3000）
    ├── 本地账号密码鉴权（scrypt 加盐哈希 + HMAC 签名会话，无需 Google）
-   ├── 标准 PostgreSQL 15/16（本机或阿里云/腾讯云 RDS 内网连接）
-   └── 第三方国内 AI 接口（通义千问 / 硅基流动 / Kimi / DeepSeek 等，AES-256-GCM 加密存库）
+   ├── 标准 PostgreSQL 15/16（业务数据 + 盯盘异步入库队列，本机或云 RDS 内网连接）
+   └── 第三方国内 AI 接口 + 盯盘凭据/推送通道（均使用 AES-256-GCM 加密存库）
 ```
 
 ### 最低服务器配置建议
@@ -103,10 +103,19 @@ SQL_DB_NAME="pricepulse"
 SQL_SSL="false"
 
 # ===== 安全密钥（极其重要，请妥善备份，切勿随意更换）=====
-# 用于 AES-256-GCM 加密保存在数据库中的第三方 AI API Key
+# 用于 AES-256-GCM 加密保存第三方 AI Key、闲鱼账号 Cookie/代理及外部推送通道凭据
 AI_KEY_ENCRYPTION_SECRET="替换为上面生成的第一串 64 位十六进制密钥"
 # 用于签发本地账号密码登录的会话 Token（不配置则每次重启服务后需重新登录）
 SESSION_SIGNING_SECRET="替换为上面生成的第二串 64 位十六进制密钥"
+
+# ===== 自动盯盘与异步入库队列（均带默认值，可按需调整）=====
+# 服务端 Playwright 无人值守巡检开关（默认 false，使用油猴/本地代理/Webhook 模式无需开启）
+ENABLE_PLAYWRIGHT_MONITOR="false"
+INGEST_MAX_ITEMS_PER_REQUEST="200"
+INGEST_RATE_LIMIT_PER_5MIN="300"
+INGEST_ITEMS_PER_5MIN="3000"
+INGEST_WORKER_CONCURRENCY="2"
+MONITOR_MISS_THRESHOLD="3"
 
 # ===== 可选项（国内纯本地部署全部留空即可）=====
 # 如国内服务器无法访问 Google，留空即可，登录页会自动隐藏 Google 登录并默认使用账号密码登录
@@ -124,7 +133,7 @@ chmod 600 /opt/price-pulse/.env
 ```
 
 > **重要提醒**：
-> 1. 切勿删除或随意修改 `AI_KEY_ENCRYPTION_SECRET`，否则数据库中已加密保存的第三方 AI Key 将无法解密，需要用户在页面重新填写。
+> 1. 切勿删除或随意修改 `AI_KEY_ENCRYPTION_SECRET`，否则数据库中已加密保存的第三方 AI Key、闲鱼账号 Cookie/代理以及推送通道配置将无法解密，需要用户在页面重新填写。
 > 2. 国内纯本地部署**不要**放 `firebase-applet-config.json`，留空 `VITE_FIREBASE_*` 即可让前端自动隐藏不可用的 Google 登录入口，只展示国内直连的「账号登录 / 快速注册」。
 
 ### 2.5 推送数据库表结构并构建前端
@@ -132,7 +141,9 @@ chmod 600 /opt/price-pulse/.env
 ```bash
 cd /opt/price-pulse
 
-# 自动创建 7 张业务表（users, local_accounts, competitor_items, price_points, price_alerts, listing_drafts, ai_provider_configs）
+# 自动创建全部 14 张业务表：
+# 核心雷达：users, local_accounts, competitor_items, price_points, price_alerts, listing_drafts, ai_provider_configs
+# 自动盯盘：monitor_tasks, monitor_hits, monitor_hit_prices, monitor_ingest_jobs, monitor_accounts, notification_channels, webhook_ingest_tokens
 npx drizzle-kit push --config=src/db/drizzle.config.ts
 
 # 构建生产前端静态文件到 dist/
@@ -248,6 +259,7 @@ COPY --from=builder /app/dist ./dist
 COPY server.ts ./
 COPY server ./server
 COPY src ./src
+COPY scripts ./scripts
 EXPOSE 3000
 CMD ["node", "server.ts"]
 ```
@@ -317,7 +329,7 @@ docker compose run --rm app npx drizzle-kit push --config=src/db/drizzle.config.
 cd /opt/price-pulse
 sudo -u www-data git pull origin main
 sudo -u www-data npm ci
-# 如果新版本有表结构变更，先执行 schema 同步
+# 如果涉及表结构或唯一索引变更，若是从旧版本升级请先参考下方 5.7 节执行去重，再同步 schema
 sudo -u www-data npx drizzle-kit push --config=src/db/drizzle.config.ts
 sudo -u www-data npm run build
 sudo systemctl restart price-pulse
@@ -384,7 +396,7 @@ sudo tail -f /var/log/nginx/error.log
 # 查看磁盘与内存占用
 df -h && free -h
 
-# 查看数据库各表行数健康度
+# 查看数据库各表行数与异步入库队列健康度
 set -a && source /opt/price-pulse/.env && set +a
 PGPASSWORD="$SQL_PASSWORD" psql -h "$SQL_HOST" -p "${SQL_PORT:-5432}" -U "$SQL_USER" -d "$SQL_DB_NAME" -c "
 SELECT 'users' AS tbl, count(*) FROM users
@@ -392,7 +404,12 @@ UNION ALL SELECT 'local_accounts', count(*) FROM local_accounts
 UNION ALL SELECT 'competitor_items', count(*) FROM competitor_items
 UNION ALL SELECT 'price_points', count(*) FROM price_points
 UNION ALL SELECT 'price_alerts', count(*) FROM price_alerts
-UNION ALL SELECT 'ai_provider_configs', count(*) FROM ai_provider_configs;
+UNION ALL SELECT 'ai_provider_configs', count(*) FROM ai_provider_configs
+UNION ALL SELECT 'monitor_tasks', count(*) FROM monitor_tasks
+UNION ALL SELECT 'monitor_hits', count(*) FROM monitor_hits
+UNION ALL SELECT 'monitor_hit_prices', count(*) FROM monitor_hit_prices
+UNION ALL SELECT 'monitor_ingest_jobs', count(*) FROM monitor_ingest_jobs
+UNION ALL SELECT 'notification_channels', count(*) FROM notification_channels;
 "
 ```
 
@@ -465,8 +482,8 @@ PGPASSWORD="$SQL_PASSWORD" psql -h "$SQL_HOST" -p "${SQL_PORT:-5432}" -U "$SQL_U
 # 2. 推送最新 Drizzle 表结构（新增 monitor_hit_prices、monitor_ingest_jobs 与唯一索引）
 sudo -u www-data npx drizzle-kit push --config=src/db/drizzle.config.ts
 
-# 3. 为历史命中记录回填首条价格历史与首次/最近出现时间
-sudo -u www-data npx tsx scripts/backfill-monitor-hit-history.ts
+# 3. 为历史命中记录回填首条价格历史与首次/最近出现时间（Node 22 原生支持运行 .ts，无需额外安装 tsx）
+sudo -u www-data node scripts/backfill-monitor-hit-history.ts
 ```
 
 可选异步入库队列环境变量（均带默认值）：
