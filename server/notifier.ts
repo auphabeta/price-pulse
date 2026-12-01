@@ -7,7 +7,7 @@ import {
 import { assertSafeOutboundWebhookUrl } from './urlGuard.ts';
 
 export interface OutboundNotificationPayload {
-  event: 'price_drop' | 'monitor_hit' | 'test';
+  event: 'price_drop' | 'monitor_hit' | 'hit_price_down' | 'hit_delisted' | 'test';
   title: string;
   summary: string;
   details: string[];
@@ -211,10 +211,12 @@ export async function sendSingleChannelNotification(
 
 export async function dispatchUserNotifications(
   userUid: string,
-  eventType: 'price_drop' | 'monitor_hit',
+  eventType: 'price_drop' | 'monitor_hit' | 'hit_price_down' | 'hit_delisted',
   payload: OutboundNotificationPayload
 ): Promise<number> {
-  const channels = await listActiveDecryptedNotificationChannels(userUid, eventType);
+  const channelFilter: 'price_drop' | 'monitor_hit' =
+    eventType === 'price_drop' || eventType === 'hit_price_down' ? 'price_drop' : 'monitor_hit';
+  const channels = await listActiveDecryptedNotificationChannels(userUid, channelFilter);
   if (channels.length === 0) return 0;
 
   const results = await Promise.all(

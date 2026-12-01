@@ -1,10 +1,12 @@
 import crypto from 'crypto';
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, lt, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   competitorItems,
   monitorAccounts,
+  monitorHitPrices,
   monitorHits,
+  monitorIngestJobs,
   monitorTasks,
   notificationChannels,
   webhookIngestTokens,
@@ -12,8 +14,15 @@ import {
 import type {
   MonitorAccountPublic,
   MonitorHit,
+  MonitorHitEventType,
+  MonitorHitPricePoint,
+  MonitorHitPriceSource,
   MonitorHitStatus,
   MonitorHitVerdict,
+  MonitorIngestItemInput,
+  MonitorIngestJobResultSummary,
+  MonitorIngestJobStatus,
+  MonitorIngestJobSummary,
   MonitorTask,
   NotificationChannelPublic,
   NotificationChannelType,
@@ -42,6 +51,7 @@ function mapTaskRow(
     autoImportScore: row.autoImportScore,
     intervalMinutes: row.intervalMinutes,
     enabled: row.enabled,
+    criteriaVersion: row.criteriaVersion ?? 1,
     lastRunAt: row.lastRunAt ? row.lastRunAt.toISOString() : null,
     lastRunSummary: row.lastRunSummary,
     totalHits: counts?.total ?? 0,
@@ -62,6 +72,7 @@ function mapHitRow(row: typeof monitorHits.$inferSelect, taskName?: string): Mon
     sellerName: row.sellerName,
     price: row.price,
     originalPrice: row.originalPrice ?? undefined,
+    previousPrice: row.previousPrice ?? undefined,
     region: row.region || undefined,
     salesSignal: row.salesSignal || undefined,
     sourceUrl: row.sourceUrl,
@@ -73,6 +84,12 @@ function mapHitRow(row: typeof monitorHits.$inferSelect, taskName?: string): Mon
     status: (row.status as MonitorHitStatus) || 'new',
     linkedItemId: row.linkedItemId ?? null,
     capturedAt: row.capturedAt.toISOString(),
+    firstSeenAt: (row.firstSeenAt || row.capturedAt).toISOString(),
+    lastSeenAt: (row.lastSeenAt || row.capturedAt).toISOString(),
+    lastEvent: ((row.lastEvent as MonitorHitEventType) || 'new'),
+    lastEventAt: (row.lastEventAt || row.capturedAt).toISOString(),
+    missCount: row.missCount ?? 0,
+    criteriaVersion: row.criteriaVersion ?? 1,
   };
 }
 
@@ -258,6 +275,18 @@ export async function updateUserMonitorTask(
   if (patch.lastRunAt !== undefined) updateSet.lastRunAt = patch.lastRunAt;
   if (patch.lastRunSummary !== undefined) updateSet.lastRunSummary = patch.lastRunSummary;
 
+  const criteriaFieldsChanged =
+    patch.minPrice !== undefined ||
+    patch.maxPrice !== undefined ||
+    patch.region !== undefined ||
+    patch.freeShippingOnly !== undefined ||
+    patch.excludeKeywords !== undefined ||
+    patch.aiCriteria !== undefined;
+
+  if (criteriaFieldsChanged) {
+    updateSet.criteriaVersion = sql`${monitorTasks.criteriaVersion} + 1`;
+  }
+
   const updated = await db
     .update(monitorTasks)
     .set(updateSet)
@@ -284,7 +313,7 @@ export async function listUserMonitorHits(userUid: string, limit = 80): Promise<
       .select()
       .from(monitorHits)
       .where(eq(monitorHits.userUid, userUid))
-      .orderBy(desc(monitorHits.capturedAt))
+      .orderBy(desc(monitorHits.lastEventAt), desc(monitorHits.capturedAt))
       .limit(limit),
     db
       .select({ id: monitorTasks.id, name: monitorTasks.name })
@@ -309,6 +338,25 @@ export async function getUserMonitorHitById(
   return mapHitRow(rows[0]);
 }
 
+export async function findExistingMonitorHit(
+  userUid: string,
+  taskId: string,
+  externalId: string
+): Promise<MonitorHit | null> {
+  const rows = await db
+    .select()
+    .from(monitorHits)
+    .where(
+      and(
+        eq(monitorHits.userUid, userUid),
+        eq(monitorHits.taskId, taskId),
+        eq(monitorHits.externalId, externalId)
+      )
+    )
+    .limit(1);
+  return rows[0] ? mapHitRow(rows[0]) : null;
+}
+
 export async function upsertMonitorHit(
   userUid: string,
   payload: {
@@ -319,6 +367,7 @@ export async function upsertMonitorHit(
     sellerName: string;
     price: number;
     originalPrice?: number;
+    previousPrice?: number | null;
     region?: string;
     salesSignal?: string;
     sourceUrl: string;
@@ -329,47 +378,48 @@ export async function upsertMonitorHit(
     aiTip: string;
     status: MonitorHitStatus;
     linkedItemId?: string | null;
+    lastEvent?: MonitorHitEventType;
+    updateEventTimestamp?: boolean;
+    missCount?: number;
+    criteriaVersion?: number;
   }
 ): Promise<MonitorHit> {
-  const existing = await db
-    .select()
-    .from(monitorHits)
-    .where(
-      and(
-        eq(monitorHits.userUid, userUid),
-        eq(monitorHits.taskId, payload.taskId),
-        eq(monitorHits.externalId, payload.externalId)
-      )
-    )
-    .limit(1);
+  const now = new Date();
+  const id = `mhit-${crypto.randomUUID().slice(0, 10)}`;
+  const lastEvent: MonitorHitEventType = payload.lastEvent || 'new';
+  const missCount = payload.missCount ?? 0;
+  const criteriaVersion = payload.criteriaVersion ?? 1;
 
-  if (existing[0]) {
-    const [updated] = await db
-      .update(monitorHits)
-      .set({
-        title: payload.title,
-        sellerName: payload.sellerName,
-        price: payload.price,
-        originalPrice: payload.originalPrice ?? null,
-        region: payload.region || '',
-        salesSignal: payload.salesSignal || '',
-        sourceUrl: payload.sourceUrl,
-        description: payload.description,
-        aiScore: payload.aiScore,
-        aiVerdict: payload.aiVerdict,
-        aiReason: payload.aiReason,
-        aiTip: payload.aiTip,
-        status: payload.status,
-        linkedItemId: payload.linkedItemId ?? existing[0].linkedItemId,
-        capturedAt: new Date(),
-      })
-      .where(eq(monitorHits.id, existing[0].id))
-      .returning();
-    return mapHitRow(updated);
+  const conflictSet: Record<string, unknown> = {
+    title: payload.title,
+    sellerName: payload.sellerName,
+    price: payload.price,
+    originalPrice: payload.originalPrice ?? null,
+    region: payload.region || '',
+    salesSignal: payload.salesSignal || '',
+    sourceUrl: payload.sourceUrl,
+    description: payload.description,
+    aiScore: payload.aiScore,
+    aiVerdict: payload.aiVerdict,
+    aiReason: payload.aiReason,
+    aiTip: payload.aiTip,
+    // Never overwrite user-managed 'ignored' or 'imported' statuses
+    status: sql`CASE WHEN ${monitorHits.status} IN ('ignored', 'imported') THEN ${monitorHits.status} ELSE ${payload.status} END`,
+    linkedItemId: sql`COALESCE(${monitorHits.linkedItemId}, ${payload.linkedItemId ?? null})`,
+    lastSeenAt: now,
+    missCount,
+    criteriaVersion,
+  };
+
+  if (payload.previousPrice !== undefined) {
+    conflictSet.previousPrice = payload.previousPrice;
+  }
+  if (payload.updateEventTimestamp) {
+    conflictSet.lastEvent = lastEvent;
+    conflictSet.lastEventAt = now;
   }
 
-  const id = `mhit-${crypto.randomUUID().slice(0, 10)}`;
-  const [inserted] = await db
+  const [saved] = await db
     .insert(monitorHits)
     .values({
       id,
@@ -381,6 +431,7 @@ export async function upsertMonitorHit(
       sellerName: payload.sellerName,
       price: payload.price,
       originalPrice: payload.originalPrice ?? null,
+      previousPrice: payload.previousPrice ?? null,
       region: payload.region || '',
       salesSignal: payload.salesSignal || '',
       sourceUrl: payload.sourceUrl,
@@ -391,11 +442,116 @@ export async function upsertMonitorHit(
       aiTip: payload.aiTip,
       status: payload.status,
       linkedItemId: payload.linkedItemId ?? null,
-      capturedAt: new Date(),
+      capturedAt: now,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      lastEvent,
+      lastEventAt: now,
+      missCount,
+      criteriaVersion,
+    })
+    .onConflictDoUpdate({
+      target: [monitorHits.userUid, monitorHits.taskId, monitorHits.externalId],
+      set: conflictSet,
     })
     .returning();
 
-  return mapHitRow(inserted);
+  return mapHitRow(saved);
+}
+
+export async function recordMonitorHitPrice(
+  userUid: string,
+  hitId: string,
+  price: number,
+  source: MonitorHitPriceSource = 'webhook',
+  recordedAt?: Date
+): Promise<MonitorHitPricePoint> {
+  const id = `mhp-${crypto.randomUUID().slice(0, 10)}`;
+  const [inserted] = await db
+    .insert(monitorHitPrices)
+    .values({
+      id,
+      hitId,
+      userUid,
+      price,
+      recordedAt: recordedAt || new Date(),
+      source,
+    })
+    .returning();
+
+  return {
+    id: inserted.id,
+    hitId: inserted.hitId,
+    price: inserted.price,
+    recordedAt: inserted.recordedAt.toISOString(),
+    source: (inserted.source as MonitorHitPriceSource) || 'webhook',
+  };
+}
+
+export async function listMonitorHitPrices(
+  userUid: string,
+  hitId: string,
+  limit = 200
+): Promise<MonitorHitPricePoint[]> {
+  const rows = await db
+    .select()
+    .from(monitorHitPrices)
+    .where(and(eq(monitorHitPrices.hitId, hitId), eq(monitorHitPrices.userUid, userUid)))
+    .orderBy(asc(monitorHitPrices.recordedAt))
+    .limit(limit);
+
+  return rows.map((r) => ({
+    id: r.id,
+    hitId: r.hitId,
+    price: r.price,
+    recordedAt: r.recordedAt.toISOString(),
+    source: (r.source as MonitorHitPriceSource) || 'webhook',
+  }));
+}
+
+export async function processSnapshotMissingHits(
+  userUid: string,
+  taskId: string,
+  seenExternalIds: Set<string>,
+  missThreshold = 3
+): Promise<number> {
+  const candidates = await db
+    .select()
+    .from(monitorHits)
+    .where(and(eq(monitorHits.userUid, userUid), eq(monitorHits.taskId, taskId)));
+
+  let newlyDelisted = 0;
+  const now = new Date();
+  for (const row of candidates) {
+    if (seenExternalIds.has(row.externalId)) continue;
+    if (row.lastEvent === 'delisted') continue;
+
+    const nextMiss = (row.missCount ?? 0) + 1;
+    if (nextMiss >= missThreshold) {
+      const tipSuffix = `疑似下架（连续 ${nextMiss} 次完整快照未出现）`;
+      const nextTip = row.aiTip.includes('疑似下架')
+        ? row.aiTip
+        : row.aiTip
+          ? `${tipSuffix} · ${row.aiTip}`
+          : tipSuffix;
+      await db
+        .update(monitorHits)
+        .set({
+          missCount: nextMiss,
+          lastEvent: 'delisted',
+          lastEventAt: now,
+          aiTip: nextTip,
+        })
+        .where(eq(monitorHits.id, row.id));
+      newlyDelisted += 1;
+    } else {
+      await db
+        .update(monitorHits)
+        .set({ missCount: nextMiss })
+        .where(eq(monitorHits.id, row.id));
+    }
+  }
+  return newlyDelisted;
 }
 
 export async function updateMonitorHitStatus(
@@ -420,6 +576,198 @@ export async function deleteUserMonitorHit(userUid: string, hitId: string): Prom
     .where(and(eq(monitorHits.id, hitId), eq(monitorHits.userUid, userUid)))
     .returning({ id: monitorHits.id });
   return deleted.length > 0;
+}
+
+// ---------- Monitor Ingest Jobs (PostgreSQL Queue) ----------
+
+function mapJobRow(
+  row: typeof monitorIngestJobs.$inferSelect,
+  taskName?: string
+): MonitorIngestJobSummary {
+  return {
+    id: row.id,
+    taskId: row.taskId,
+    taskName,
+    itemCount: row.itemCount,
+    status: (row.status as MonitorIngestJobStatus) || 'queued',
+    attempts: row.attempts,
+    result: row.result ?? null,
+    error: row.error,
+    createdAt: row.createdAt.toISOString(),
+    startedAt: row.startedAt ? row.startedAt.toISOString() : null,
+    finishedAt: row.finishedAt ? row.finishedAt.toISOString() : null,
+  };
+}
+
+export interface ClaimedMonitorIngestJob {
+  id: string;
+  userUid: string;
+  taskId: string;
+  payload: MonitorIngestItemInput[];
+  options: { runAi: boolean; sendNotifications: boolean; snapshot: boolean; source?: string };
+  itemCount: number;
+  attempts: number;
+}
+
+export async function createMonitorIngestJob(
+  userUid: string,
+  taskId: string,
+  payload: MonitorIngestItemInput[],
+  options: { runAi: boolean; sendNotifications: boolean; snapshot: boolean; source?: string }
+): Promise<MonitorIngestJobSummary> {
+  const id = `mjob-${crypto.randomUUID().slice(0, 12)}`;
+  const [inserted] = await db
+    .insert(monitorIngestJobs)
+    .values({
+      id,
+      userUid,
+      taskId,
+      payload,
+      options,
+      itemCount: payload.length,
+      status: 'queued',
+      attempts: 0,
+      result: null,
+      error: '',
+      createdAt: new Date(),
+    })
+    .returning();
+  return mapJobRow(inserted);
+}
+
+export async function getMonitorIngestJobById(
+  userUid: string,
+  jobId: string
+): Promise<MonitorIngestJobSummary | null> {
+  const rows = await db
+    .select()
+    .from(monitorIngestJobs)
+    .where(and(eq(monitorIngestJobs.id, jobId), eq(monitorIngestJobs.userUid, userUid)))
+    .limit(1);
+  if (!rows[0]) return null;
+  const task = await getUserMonitorTaskById(userUid, rows[0].taskId);
+  return mapJobRow(rows[0], task?.name);
+}
+
+export async function listRecentMonitorIngestJobs(
+  userUid: string,
+  limit = 10
+): Promise<MonitorIngestJobSummary[]> {
+  const [jobs, tasks] = await Promise.all([
+    db
+      .select()
+      .from(monitorIngestJobs)
+      .where(eq(monitorIngestJobs.userUid, userUid))
+      .orderBy(desc(monitorIngestJobs.createdAt))
+      .limit(limit),
+    db
+      .select({ id: monitorTasks.id, name: monitorTasks.name })
+      .from(monitorTasks)
+      .where(eq(monitorTasks.userUid, userUid)),
+  ]);
+  const taskNameMap = new Map(tasks.map((t) => [t.id, t.name]));
+  return jobs.map((j) => mapJobRow(j, taskNameMap.get(j.taskId)));
+}
+
+export async function claimNextMonitorIngestJob(
+  busyUserUids: string[]
+): Promise<ClaimedMonitorIngestJob | null> {
+  const excludeClause =
+    busyUserUids.length > 0
+      ? sql`AND user_uid NOT IN (${sql.join(
+          busyUserUids.map((uid) => sql`${uid}`),
+          sql`, `
+        )})`
+      : sql``;
+
+  const result = await db.execute(sql`
+    UPDATE monitor_ingest_jobs
+    SET status = 'running', started_at = NOW(), attempts = attempts + 1
+    WHERE id = (
+      SELECT id
+      FROM monitor_ingest_jobs
+      WHERE status = 'queued'
+      ${excludeClause}
+      ORDER BY created_at ASC
+      FOR UPDATE SKIP LOCKED
+      LIMIT 1
+    )
+    RETURNING id, user_uid, task_id, payload, options, item_count, attempts
+  `);
+
+  const rows = (result as unknown as { rows?: Array<Record<string, unknown>> }).rows || [];
+  const row = rows[0];
+  if (!row) return null;
+
+  return {
+    id: String(row.id),
+    userUid: String(row.user_uid),
+    taskId: String(row.task_id),
+    payload: Array.isArray(row.payload) ? (row.payload as MonitorIngestItemInput[]) : [],
+    options:
+      row.options && typeof row.options === 'object'
+        ? (row.options as {
+            runAi: boolean;
+            sendNotifications: boolean;
+            snapshot: boolean;
+            source?: string;
+          })
+        : { runAi: true, sendNotifications: true, snapshot: false },
+    itemCount: Number(row.item_count || 0),
+    attempts: Number(row.attempts || 1),
+  };
+}
+
+export async function completeMonitorIngestJob(
+  jobId: string,
+  resultSummary: MonitorIngestJobResultSummary
+): Promise<void> {
+  await db
+    .update(monitorIngestJobs)
+    .set({
+      status: 'done',
+      result: resultSummary,
+      error: '',
+      finishedAt: new Date(),
+    })
+    .where(eq(monitorIngestJobs.id, jobId));
+}
+
+export async function failOrRequeueMonitorIngestJob(
+  jobId: string,
+  attempts: number,
+  errorMessage: string,
+  maxAttempts = 3
+): Promise<'queued' | 'failed'> {
+  const nextStatus = attempts < maxAttempts ? 'queued' : 'failed';
+  await db
+    .update(monitorIngestJobs)
+    .set({
+      status: nextStatus,
+      error: errorMessage.slice(0, 500),
+      finishedAt: nextStatus === 'failed' ? new Date() : null,
+    })
+    .where(eq(monitorIngestJobs.id, jobId));
+  return nextStatus;
+}
+
+export async function recoverStuckMonitorIngestJobs(staleMinutes = 10): Promise<number> {
+  const cutoff = new Date(Date.now() - staleMinutes * 60 * 1000);
+  const recovered = await db
+    .update(monitorIngestJobs)
+    .set({ status: 'queued' })
+    .where(and(eq(monitorIngestJobs.status, 'running'), lt(monitorIngestJobs.startedAt, cutoff)))
+    .returning({ id: monitorIngestJobs.id });
+  return recovered.length;
+}
+
+export async function cleanupOldMonitorIngestJobs(days = 7): Promise<number> {
+  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const removed = await db
+    .delete(monitorIngestJobs)
+    .where(and(eq(monitorIngestJobs.status, 'done'), lt(monitorIngestJobs.finishedAt, cutoff)))
+    .returning({ id: monitorIngestJobs.id });
+  return removed.length;
 }
 
 /**

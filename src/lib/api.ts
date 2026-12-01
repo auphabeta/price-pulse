@@ -5,6 +5,7 @@ import type {
   CopyBreakdown,
   MonitorAccountPublic,
   MonitorHit,
+  MonitorHitPricePoint,
   MonitorIngestItemInput,
   MonitorIngestResult,
   MonitorOverviewData,
@@ -455,6 +456,9 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ status }),
     }),
+
+  getMonitorHitPrices: (hitId: string) =>
+    apiFetch<{ points: MonitorHitPricePoint[] }>(`/api/monitor/hits/${hitId}/prices`),
 
   deleteMonitorHit: (hitId: string) =>
     apiFetch<{ ok: boolean }>(`/api/monitor/hits/${hitId}`, {

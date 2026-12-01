@@ -30,6 +30,7 @@ import {
   upsertUserDraft,
 } from './src/db/repository.ts';
 import {
+  createMonitorIngestJob,
   createUserMonitorAccount,
   createUserMonitorTask,
   createUserNotificationChannel,
@@ -38,9 +39,12 @@ import {
   deleteUserMonitorTask,
   deleteUserNotificationChannel,
   getDecryptedNotificationChannelById,
+  getMonitorIngestJobById,
   getUserMonitorHitById,
   getUserMonitorTaskById,
   getUserWebhookTokenPublic,
+  listMonitorHitPrices,
+  listRecentMonitorIngestJobs,
   listUserMonitorAccounts,
   listUserMonitorHits,
   listUserMonitorTasks,
@@ -78,11 +82,14 @@ import {
 import { draftMonitorTaskFromNaturalLanguage } from './server/monitorAi.ts';
 import {
   checkWebhookIngestRateLimit,
+  getIngestLimits,
   getPlaywrightCapability,
   ingestListingsForTask,
   runPlaywrightTaskCrawl,
   startMonitorScheduler,
 } from './server/monitorEngine.ts';
+import { normalizeIngestPayload } from './server/monitorRules.ts';
+import { kickIngestWorker, startIngestWorker } from './server/ingestWorker.ts';
 import {
   dispatchUserNotifications,
   sendSingleChannelNotification,
@@ -601,14 +608,15 @@ async function startServer() {
   app.get('/api/monitor/overview', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user!.uid;
-      const [tasks, hits, accounts, webhookToken, playwright] = await Promise.all([
+      const [tasks, hits, accounts, webhookToken, playwright, recentJobs] = await Promise.all([
         listUserMonitorTasks(uid),
         listUserMonitorHits(uid, 80),
         listUserMonitorAccounts(uid),
         getUserWebhookTokenPublic(uid),
         getPlaywrightCapability(),
+        listRecentMonitorIngestJobs(uid, 10),
       ]);
-      res.json({ tasks, hits, accounts, webhookToken, playwright });
+      res.json({ tasks, hits, accounts, webhookToken, playwright, recentJobs });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || '加载自动盯盘数据失败' });
     }
@@ -724,22 +732,40 @@ async function startServer() {
         res.status(404).json({ error: '未找到指定监控任务' });
         return;
       }
-      const rawItems = Array.isArray(req.body?.items)
-        ? (req.body.items as MonitorIngestItemInput[])
-        : req.body?.item
-          ? [req.body.item as MonitorIngestItemInput]
-          : [];
-      if (rawItems.length === 0) {
+      const normalizedItems = normalizeIngestPayload(req.body);
+      if (normalizedItems.length === 0) {
         res.status(400).json({ error: '请提供至少 1 条商品数据进行规则与 AI 过滤测试' });
         return;
       }
-      const result = await ingestListingsForTask(req.user!.uid, task, rawItems, {
-        runAi: req.body?.runAi !== false,
-        sendNotifications: Boolean(req.body?.sendNotifications),
-      });
+      const result = await ingestListingsForTask(
+        req.user!.uid,
+        task,
+        normalizedItems.slice(0, 20),
+        {
+          runAi: req.body?.runAi !== false,
+          sendNotifications: Boolean(req.body?.sendNotifications),
+          snapshot: Boolean(req.body?.snapshot),
+          source: 'manual',
+        }
+      );
       res.json({ result });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || '执行 AI 过滤实测失败' });
+    }
+  });
+
+  app.get('/api/monitor/hits/:id/prices', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const hit = await getUserMonitorHitById(uid, req.params.id);
+      if (!hit) {
+        res.status(404).json({ error: '未找到该发现记录' });
+        return;
+      }
+      const points = await listMonitorHitPrices(uid, hit.id, 200);
+      res.json({ points });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '读取价格历史失败' });
     }
   });
 
@@ -751,7 +777,10 @@ async function startServer() {
         res.status(404).json({ error: '未找到该发现记录' });
         return;
       }
-      const task = await getUserMonitorTaskById(uid, hit.taskId);
+      const [task, hitPrices] = await Promise.all([
+        getUserMonitorTaskById(uid, hit.taskId),
+        listMonitorHitPrices(uid, hit.id, 200),
+      ]);
       const targetPrice = Math.max(10, Math.round(hit.price * 0.85));
       const created = await createUserItem(uid, {
         platform: hit.platform,
@@ -771,8 +800,16 @@ async function startServer() {
           targetPrice,
           dropPercentThreshold: 15,
         },
-        source: 'ai_capture',
+        source: 'monitor',
         initialNote: `由自动盯盘收件箱导入（AI ${hit.aiScore}分）`,
+        initialPriceHistory:
+          hitPrices.length > 0
+            ? hitPrices.map((pt) => ({
+                price: pt.price,
+                recordedAt: pt.recordedAt,
+                source: 'monitor' as const,
+              }))
+            : undefined,
       });
       const updatedHit = await updateMonitorHitStatus(uid, hit.id, 'imported', created.item.id);
       res.status(201).json({
@@ -852,7 +889,7 @@ async function startServer() {
     }
   });
 
-  // External token-authenticated webhook ingest for local collector / Tampermonkey / ai-goofish-monitor
+  // External token-authenticated webhook ingest (async queue by default; ?mode=sync for <= 20 items)
   app.post('/api/webhooks/monitor-ingest', async (req, res) => {
     try {
       const headerToken = String(req.headers['x-ingest-token'] || '').trim();
@@ -864,8 +901,26 @@ async function startServer() {
         res.status(401).json({ error: '缺少 X-Ingest-Token 鉴权令牌' });
         return;
       }
-      if (!checkWebhookIngestRateLimit(rawToken.slice(0, 24))) {
-        res.status(429).json({ error: '推送频率过高，请稍后重试（每 5 分钟最多 60 次）' });
+
+      const body = req.body ?? {};
+      const incoming = normalizeIngestPayload(body);
+      if (incoming.length === 0) {
+        res.status(400).json({ error: '请求体中未找到有效的商品列表（需包含 items 或 title + price）' });
+        return;
+      }
+
+      const { maxItemsPerRequest } = getIngestLimits();
+      if (incoming.length > maxItemsPerRequest) {
+        res.status(413).json({
+          error: `单次推送商品数 (${incoming.length}) 超出上限 ${maxItemsPerRequest} 条，请分批推送。`,
+          maxItemsPerRequest,
+        });
+        return;
+      }
+
+      const rateCheck = checkWebhookIngestRateLimit(rawToken.slice(0, 24), incoming.length);
+      if (!rateCheck.allowed) {
+        res.status(429).json({ error: rateCheck.reason || '推送频率过高，请稍后重试' });
         return;
       }
 
@@ -875,7 +930,6 @@ async function startServer() {
         return;
       }
 
-      const body = req.body ?? {};
       const tasks = await listUserMonitorTasks(userUid);
       let targetTask = body.taskId
         ? tasks.find((t) => t.id === String(body.taskId))
@@ -886,57 +940,94 @@ async function startServer() {
       if (!targetTask) {
         targetTask = await createUserMonitorTask(userUid, {
           name: String(body.taskName || '外部采集自动任务'),
-          keyword: String(body.keyword || body.item?.title || body.items?.[0]?.title || '闲鱼商品').slice(0, 30),
+          keyword: String(body.keyword || incoming[0]?.title || '闲鱼商品').slice(0, 30),
           aiCriteria: '识别真实有效商品，过滤引流假低价与无关配件。',
           intervalMinutes: 30,
         });
       }
 
-      // Normalize both our standard format { items: [...] } and ai-goofish-monitor single-item webhook payloads
-      let incoming: MonitorIngestItemInput[] = [];
-      if (Array.isArray(body.items)) {
-        incoming = body.items as MonitorIngestItemInput[];
-      } else if (body.item && typeof body.item === 'object') {
-        incoming = [body.item as MonitorIngestItemInput];
-      } else if (body.title && body.price !== undefined) {
-        incoming = [
-          {
-            externalId: body.id || body.externalId,
-            platform: body.platform === 'xiaohongshu' ? 'xiaohongshu' : 'xianyu',
-            title: String(body.title),
-            sellerName: String(body.seller || body.sellerName || '闲鱼卖家'),
-            price: Number(String(body.price).replace(/[^\d.]/g, '')),
-            region: String(body.region || body.area || ''),
-            salesSignal: String(body.salesSignal || body.wants || ''),
-            sourceUrl: String(body.url || body.sourceUrl || body.link || ''),
-            description: String(body.description || body.desc || ''),
-          },
-        ];
-      }
+      const isSync =
+        String(req.query.mode || '').toLowerCase() === 'sync' || body.sync === true;
+      const runAi = body.runAi !== false;
+      const sendNotifications = body.sendNotifications !== false;
+      const snapshot = Boolean(body.snapshot);
 
-      if (incoming.length === 0) {
-        res.status(400).json({ error: '请求体中未找到有效的商品列表（需包含 items 或 title + price）' });
+      if (isSync) {
+        if (incoming.length > 20) {
+          res.status(400).json({
+            error: '同步模式（mode=sync）单次最多处理 20 条商品，请去掉 mode=sync 使用异步队列入库。',
+          });
+          return;
+        }
+        const result = await ingestListingsForTask(userUid, targetTask, incoming, {
+          runAi,
+          sendNotifications,
+          snapshot,
+          source: 'webhook',
+        });
+
+        res.json({
+          ok: true,
+          taskId: targetTask.id,
+          taskName: targetTask.name,
+          processed: result.processed,
+          recommended: result.recommended,
+          filtered: result.filtered,
+          newCount: result.newCount,
+          priceChanged: result.priceChanged,
+          delistedCount: result.delistedCount,
+          skippedAiCount: result.skippedAiCount,
+          priceUpdated: result.priceUpdatedItems.length,
+          autoImported: result.autoImportedItems.length,
+          notificationsSent: result.notificationsSent,
+        });
         return;
       }
 
-      const result = await ingestListingsForTask(userUid, targetTask, incoming, {
-        runAi: body.runAi !== false,
-        sendNotifications: body.sendNotifications !== false,
+      const job = await createMonitorIngestJob(userUid, targetTask.id, incoming, {
+        runAi,
+        sendNotifications,
+        snapshot,
+        source: 'webhook',
       });
+      kickIngestWorker();
 
-      res.json({
+      res.status(202).json({
         ok: true,
+        jobId: job.id,
         taskId: targetTask.id,
         taskName: targetTask.name,
-        processed: result.processed,
-        recommended: result.recommended,
-        filtered: result.filtered,
-        priceUpdated: result.priceUpdatedItems.length,
-        autoImported: result.autoImportedItems.length,
-        notificationsSent: result.notificationsSent,
+        queued: incoming.length,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message || '外部采集入库失败' });
+    }
+  });
+
+  app.get('/api/webhooks/monitor-ingest/jobs/:id', async (req, res) => {
+    try {
+      const headerToken = String(req.headers['x-ingest-token'] || '').trim();
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const rawToken = headerToken || bearerToken;
+
+      if (!rawToken) {
+        res.status(401).json({ error: '缺少 X-Ingest-Token 鉴权令牌' });
+        return;
+      }
+      const userUid = await resolveUserByWebhookToken(rawToken);
+      if (!userUid) {
+        res.status(401).json({ error: '采集入库令牌无效或已重置' });
+        return;
+      }
+      const job = await getMonitorIngestJobById(userUid, req.params.id);
+      if (!job) {
+        res.status(404).json({ error: '未找到指定入库任务' });
+        return;
+      }
+      res.json({ ok: true, job });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message || '查询异步入库任务失败' });
     }
   });
 
@@ -1093,6 +1184,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`价脉雷达服务端已启动: http://0.0.0.0:${PORT}`);
+    startIngestWorker();
     startMonitorScheduler();
   });
 }

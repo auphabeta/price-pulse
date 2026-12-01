@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   FlaskConical,
+  History,
   KeyRound,
   Layers,
   Loader2,
@@ -23,14 +24,18 @@ import {
 import type {
   CompetitorItem,
   MonitorHit,
+  MonitorHitEventType,
+  MonitorHitPricePoint,
   MonitorIngestResult,
   MonitorOverviewData,
   MonitorTask,
   PriceAlertEvent,
+  PricePoint,
   ServiceCategory,
 } from '../types';
 import { api, formatDateTime, SERVICE_CATEGORIES } from '../lib/api';
 import MonitorOverviewCard from './MonitorOverviewCard';
+import ItemTrendSparkline from './ItemTrendSparkline';
 
 interface MonitorViewProps {
   alerts: PriceAlertEvent[];
@@ -167,6 +172,11 @@ function buildTampermonkeyScript(endpoint: string, token: string, taskId: string
       const wantsLine = lines.find((l) => /人想要|信用|包邮|发货/.test(l)) || '';
       const sellerLine = lines.find((l) => l !== title && !/[¥￥]/.test(l) && l.length <= 24) || '闲鱼卖家';
       const idMatch = href.match(/[?&]id=([^&]+)/);
+      const freeShipping = /(不包邮|邮费自理|运费自理|运费另算|到付|自提|不含运费)/.test(text)
+        ? false
+        : /(包邮|免运费|免邮)/.test(text)
+          ? true
+          : undefined;
 
       seen.add(href);
       items.push({
@@ -176,10 +186,11 @@ function buildTampermonkeyScript(endpoint: string, token: string, taskId: string
         price,
         sellerName: sellerLine,
         salesSignal: wantsLine,
+        freeShipping,
         sourceUrl: href,
         description: text.slice(0, 600),
       });
-      if (items.length >= 25) break;
+      if (items.length >= 20) break;
     }
     return items;
   }
@@ -216,7 +227,7 @@ function buildTampermonkeyScript(endpoint: string, token: string, taskId: string
       btn.textContent = '正在推送 ' + items.length + ' 条给 AI 筛选...';
       GM_xmlhttpRequest({
         method: 'POST',
-        url: ENDPOINT,
+        url: ENDPOINT + '?mode=sync',
         headers: {
           'Content-Type': 'application/json',
           'X-Ingest-Token': INGEST_TOKEN,
@@ -229,9 +240,12 @@ function buildTampermonkeyScript(endpoint: string, token: string, taskId: string
           btn.disabled = false;
           try {
             const data = JSON.parse(res.responseText || '{}');
-            if (res.status >= 200 && res.status < 300 && data.result) {
+            if (res.status >= 200 && res.status < 300 && data.ok) {
+              const rec = Number(data.recommended || 0);
+              const upd = Number(data.priceUpdated || 0);
+              const cached = Number(data.skippedAiCount || 0);
               btn.textContent =
-                '推送成功：推荐 ' + data.result.recommended + ' 条 / 追价 ' + data.result.priceUpdatedItems.length + ' 条';
+                '推送成功：推荐 ' + rec + ' 条 / 追价 ' + upd + ' 条' + (cached > 0 ? ' / 复用缓存 ' + cached + ' 条' : '');
             } else {
               btn.textContent = '推送失败：' + (data.error || res.status);
             }
@@ -258,15 +272,15 @@ function buildTampermonkeyScript(endpoint: string, token: string, taskId: string
 
 function buildNodeCollectorScript(endpoint: string, token: string, taskId: string): string {
   const safeToken = token || '请在此填入刚生成的_jmr_ingest_令牌';
-  return `// goofish-push-agent.mjs — 价脉雷达本地采集推送代理
-// 运行方式: node goofish-push-agent.mjs [可选: 本地采集结果JSON文件路径]
-// 也支持在本地 Playwright / cron 任务中直接调用 pushToPricePulse(items)
+  return `// goofish-push-agent.mjs — 价脉雷达本地采集推送代理（默认异步队列入库，单次最多 200 条）
+// 运行方式: node goofish-push-agent.mjs [本地采集结果JSON文件路径] [--snapshot]
+// 也支持在本地 Playwright / cron 任务中直接调用 pushToPricePulse(items) 与 pollJob(jobId)
 
 const ENDPOINT = ${JSON.stringify(endpoint)};
 const INGEST_TOKEN = ${JSON.stringify(safeToken)};
 const TARGET_TASK_ID = ${JSON.stringify(taskId || '')};
 
-export async function pushToPricePulse(items) {
+export async function pushToPricePulse(items, options = {}) {
   const res = await fetch(ENDPOINT, {
     method: 'POST',
     headers: {
@@ -275,6 +289,7 @@ export async function pushToPricePulse(items) {
     },
     body: JSON.stringify({
       ...(TARGET_TASK_ID ? { taskId: TARGET_TASK_ID } : {}),
+      ...(options.snapshot ? { snapshot: true } : {}),
       items,
     }),
   });
@@ -282,32 +297,48 @@ export async function pushToPricePulse(items) {
   if (!res.ok) {
     throw new Error(data.error || 'HTTP ' + res.status);
   }
-  return data.result;
+  return data; // 202: { ok, jobId, taskId, taskName, queued }
 }
 
-// CLI 直接运行：从 JSON 文件读取列表并推送
+export async function pollJob(jobId, intervalMs = 1500, timeoutMs = 120000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const res = await fetch(ENDPOINT + '/jobs/' + encodeURIComponent(jobId), {
+      headers: { 'X-Ingest-Token': INGEST_TOKEN },
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'HTTP ' + res.status);
+    }
+    if (data.job?.status === 'done' || data.job?.status === 'failed') {
+      return data.job;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error('轮询任务超时');
+}
+
+// CLI 直接运行：从 JSON 文件读取列表并推送至异步队列
 import fs from 'node:fs';
 const inputFile = process.argv[2];
+const isSnapshot = process.argv.includes('--snapshot');
 if (inputFile) {
   const raw = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
   const items = Array.isArray(raw) ? raw : raw.items || [raw];
-  pushToPricePulse(items)
-    .then((r) => {
-      console.log('推送完成:', {
-        processed: r.processed,
-        recommended: r.recommended,
-        filtered: r.filtered,
-        priceUpdated: r.priceUpdatedItems.length,
-        autoImported: r.autoImportedItems.length,
-        notificationsSent: r.notificationsSent,
-      });
+  pushToPricePulse(items, { snapshot: isSnapshot })
+    .then(async (queued) => {
+      console.log('已进入后台入库队列:', queued);
+      if (queued.jobId) {
+        const job = await pollJob(queued.jobId);
+        console.log('后台处理结果:', job.status, job.result || job.error);
+      }
     })
     .catch((err) => {
       console.error('推送失败:', err.message);
       process.exit(1);
     });
 } else {
-  console.log('用法: node goofish-push-agent.mjs ./listings.json');
+  console.log('用法: node goofish-push-agent.mjs ./listings.json [--snapshot]');
 }
 `;
 }
@@ -380,7 +411,12 @@ export default function MonitorView({
   const [inboxStatusFilter, setInboxStatusFilter] = useState<'active' | 'all' | 'linked' | 'ignored'>(
     'all'
   );
+  const [inboxEventFilter, setInboxEventFilter] = useState<'all' | MonitorHitEventType>('all');
   const [busyHitId, setBusyHitId] = useState<string | null>(null);
+  const [expandedPriceHitIds, setExpandedPriceHitIds] = useState<Record<string, boolean>>({});
+  const [hitPricesById, setHitPricesById] = useState<Record<string, MonitorHitPricePoint[]>>({});
+  const [loadingPriceHitIds, setLoadingPriceHitIds] = useState<Record<string, boolean>>({});
+  const [priceErrorByHitId, setPriceErrorByHitId] = useState<Record<string, string>>({});
 
   // Credentials & scripts tab
   const [freshToken, setFreshToken] = useState<string>('');
@@ -778,9 +814,34 @@ export default function MonitorView({
     }
   };
 
+  const handleToggleHitPrices = async (hitId: string) => {
+    const nextOpen = !expandedPriceHitIds[hitId];
+    setExpandedPriceHitIds((prev) => ({ ...prev, [hitId]: nextOpen }));
+    if (!nextOpen || hitPricesById[hitId]) return;
+
+    setLoadingPriceHitIds((prev) => ({ ...prev, [hitId]: true }));
+    setPriceErrorByHitId((prev) => {
+      const copy = { ...prev };
+      delete copy[hitId];
+      return copy;
+    });
+    try {
+      const { points } = await api.getMonitorHitPrices(hitId);
+      setHitPricesById((prev) => ({ ...prev, [hitId]: points }));
+    } catch (err) {
+      setPriceErrorByHitId((prev) => ({
+        ...prev,
+        [hitId]: (err as Error).message || '加载价格历史失败',
+      }));
+    } finally {
+      setLoadingPriceHitIds((prev) => ({ ...prev, [hitId]: false }));
+    }
+  };
+
   const tasks = overview?.tasks || [];
   const hits = overview?.hits || [];
   const accounts = overview?.accounts || [];
+  const recentJobs = overview?.recentJobs || [];
 
   const filteredHits = useMemo(() => {
     return hits.filter((h) => {
@@ -796,9 +857,10 @@ export default function MonitorView({
         return false;
       }
       if (inboxStatusFilter === 'ignored' && h.status !== 'ignored') return false;
+      if (inboxEventFilter !== 'all' && h.lastEvent !== inboxEventFilter) return false;
       return true;
     });
-  }, [hits, inboxTaskFilter, inboxVerdictFilter, inboxStatusFilter]);
+  }, [hits, inboxTaskFilter, inboxVerdictFilter, inboxStatusFilter, inboxEventFilter]);
 
   const recommendedNewCount = hits.filter(
     (h) => h.aiVerdict === 'recommended' && h.status === 'new'
@@ -1621,6 +1683,22 @@ export default function MonitorView({
                 <option value="linked">已入库 / 已自动追价</option>
                 <option value="ignored">已忽略</option>
               </select>
+
+              <select
+                value={inboxEventFilter}
+                onChange={(e) =>
+                  setInboxEventFilter(e.target.value as 'all' | MonitorHitEventType)
+                }
+                aria-label="按变动事件筛选"
+                className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A] focus:border-[#2563EB] focus:outline-none"
+              >
+                <option value="all">全部变动事件</option>
+                <option value="new">上新</option>
+                <option value="price_down">降价</option>
+                <option value="price_up">涨价</option>
+                <option value="delisted">下架 / 疑似下架</option>
+                <option value="relisted">重新上架</option>
+              </select>
             </div>
 
             <span className="font-mono text-xs tabular-nums text-[#64748B]">
@@ -1650,8 +1728,52 @@ export default function MonitorView({
                       : hit.status === 'ignored'
                         ? '已忽略'
                         : '待审核';
+                const eventMeta = (() => {
+                  switch (hit.lastEvent) {
+                    case 'price_down':
+                      return {
+                        label:
+                          typeof hit.previousPrice === 'number'
+                            ? `降价 ¥${hit.previousPrice} → ¥${hit.price}`
+                            : '降价',
+                        className: 'font-mono font-semibold tabular-nums text-[#16A34A]',
+                      };
+                    case 'price_up':
+                      return {
+                        label:
+                          typeof hit.previousPrice === 'number'
+                            ? `涨价 ¥${hit.previousPrice} → ¥${hit.price}`
+                            : '涨价',
+                        className: 'font-mono font-semibold tabular-nums text-[#DC2626]',
+                      };
+                    case 'delisted':
+                      return {
+                        label: hit.aiTip?.includes('疑似下架') ? '疑似下架' : '已下架',
+                        className: 'font-medium text-[#64748B]',
+                      };
+                    case 'relisted':
+                      return {
+                        label: '重新上架',
+                        className: 'font-medium text-[#0891B2]',
+                      };
+                    case 'new':
+                    default:
+                      return {
+                        label: '上新',
+                        className: 'font-medium text-[#2563EB]',
+                      };
+                  }
+                })();
                 const safeExternalUrl =
                   hit.sourceUrl && /^https?:\/\//i.test(hit.sourceUrl) ? hit.sourceUrl : null;
+                const pricePanelOpen = Boolean(expandedPriceHitIds[hit.id]);
+                const pricePoints = hitPricesById[hit.id] || [];
+                const adaptedPoints: PricePoint[] = pricePoints.map((p) => ({
+                  id: p.id,
+                  price: p.price,
+                  recordedAt: p.recordedAt,
+                  source: 'monitor',
+                }));
 
                 return (
                   <div
@@ -1679,6 +1801,10 @@ export default function MonitorView({
                           ·
                         </span>
                         <span className="font-medium text-[#334155]">{statusLabel}</span>
+                        <span className="text-[#CBD5E1]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className={eventMeta.className}>{eventMeta.label}</span>
                         {hit.taskName && (
                           <>
                             <span className="text-[#CBD5E1]" aria-hidden="true">
@@ -1691,7 +1817,7 @@ export default function MonitorView({
                           ·
                         </span>
                         <span className="font-mono text-[11px] tabular-nums text-[#64748B]">
-                          {formatDateTime(hit.capturedAt)}
+                          {formatDateTime(hit.lastEventAt || hit.capturedAt)}
                         </span>
                       </div>
 
@@ -1740,20 +1866,98 @@ export default function MonitorView({
                           </div>
                         )}
                       </div>
+
+                      {pricePanelOpen && (
+                        <div className="rounded border border-[#E2E8F0] bg-white px-3.5 py-3 text-xs space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-[#0F172A]">
+                              采集价格历史轨迹
+                            </span>
+                            <span className="font-mono text-[11px] tabular-nums text-[#64748B]">
+                              共 {pricePoints.length} 次变动记录
+                            </span>
+                          </div>
+                          {loadingPriceHitIds[hit.id] ? (
+                            <div className="flex items-center gap-1.5 py-3 text-[#64748B]">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              正在加载价格轨迹...
+                            </div>
+                          ) : priceErrorByHitId[hit.id] ? (
+                            <div className="text-[#B91C1C]">{priceErrorByHitId[hit.id]}</div>
+                          ) : pricePoints.length === 0 ? (
+                            <div className="text-[#64748B]">
+                              暂无历史价格变动记录（仅捕获到当前价 ¥{hit.price}）。
+                            </div>
+                          ) : (
+                            <div className="space-y-2.5">
+                              {adaptedPoints.length >= 2 && (
+                                <ItemTrendSparkline
+                                  itemId={hit.id}
+                                  itemTitle={hit.title}
+                                  priceHistory={adaptedPoints}
+                                  currentPrice={hit.price}
+                                  targetPrice={0}
+                                  alertEnabled={false}
+                                  variant="card"
+                                />
+                              )}
+                              <div className="divide-y divide-[#F1F5F9] border-t border-[#F1F5F9]">
+                                {pricePoints.map((pt) => (
+                                  <div
+                                    key={pt.id}
+                                    className="flex items-center justify-between py-1.5 font-mono text-[11px] tabular-nums"
+                                  >
+                                    <span className="text-[#64748B]">
+                                      {formatDateTime(pt.recordedAt)}
+                                    </span>
+                                    <div className="flex items-center gap-3">
+                                      <span className="text-[#94A3B8]">
+                                        {pt.source === 'webhook'
+                                          ? 'Webhook'
+                                          : pt.source === 'playwright'
+                                            ? '定时巡检'
+                                            : pt.source === 'manual'
+                                              ? '手动测试'
+                                              : '历史补齐'}
+                                      </span>
+                                      <span className="font-semibold text-[#0F172A]">
+                                        ¥{pt.price}
+                                      </span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {/* Right Price & Action Column */}
                     <div className="flex flex-row items-center justify-between gap-4 lg:flex-col lg:items-end lg:justify-start shrink-0">
                       <div className="text-left lg:text-right font-mono tabular-nums">
                         <div className="text-lg font-bold text-[#0F172A]">¥{hit.price}</div>
-                        {hit.originalPrice && hit.originalPrice > hit.price && (
+                        {hit.originalPrice && hit.originalPrice > hit.price ? (
                           <div className="text-[11px] text-[#94A3B8] line-through">
                             原价 ¥{hit.originalPrice}
                           </div>
-                        )}
+                        ) : typeof hit.previousPrice === 'number' &&
+                          hit.previousPrice !== hit.price ? (
+                          <div className="text-[11px] text-[#64748B]">
+                            上次 ¥{hit.previousPrice}
+                          </div>
+                        ) : null}
                       </div>
 
                       <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleHitPrices(hit.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 font-medium text-[#334155] hover:bg-[#F8FAFC] whitespace-nowrap"
+                        >
+                          <History className="h-3 w-3" />
+                          {pricePanelOpen ? '收起轨迹' : '价格历史'}
+                        </button>
                         {hit.linkedItemId ? (
                           <>
                             <button
@@ -2002,6 +2206,94 @@ export default function MonitorView({
                 <code>{currentScriptText}</code>
               </pre>
             </div>
+          </section>
+
+          {/* A2. Recent Async Ingest Jobs */}
+          <section className="rounded-md border border-[#E2E8F0] bg-white p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] pb-3">
+              <div>
+                <div className="text-sm font-semibold text-[#0F172A]">
+                  最近异步入库任务（Webhook 后台队列）
+                </div>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  单次 Webhook 推送默认立即返回 202 并写入 PostgreSQL 队列由后台串行研判，支持最多 200 条/批；油猴脚本默认使用 <span className="font-mono">?mode=sync</span> 实时返回。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadOverview()}
+                className="inline-flex items-center gap-1 rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-medium text-[#334155] hover:bg-[#F8FAFC] whitespace-nowrap"
+              >
+                <RefreshCw className="h-3 w-3" />
+                刷新队列
+              </button>
+            </div>
+
+            {recentJobs.length === 0 ? (
+              <div className="py-2 text-xs text-[#64748B]">
+                暂无异步入库任务记录。通过 Node 推送代理或外部 Webhook 推送后，队列执行状态会显示在此处。
+              </div>
+            ) : (
+              <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0]">
+                {recentJobs.map((job) => {
+                  const jobStatusMeta =
+                    job.status === 'done'
+                      ? { label: '已完成', className: 'text-[#16A34A]' }
+                      : job.status === 'running'
+                        ? { label: '处理中', className: 'text-[#2563EB]' }
+                        : job.status === 'failed'
+                          ? { label: '失败', className: 'text-[#DC2626]' }
+                          : { label: '排队中', className: 'text-[#D97706]' };
+                  return (
+                    <div
+                      key={job.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`font-semibold ${jobStatusMeta.className}`}>
+                            {jobStatusMeta.label}
+                          </span>
+                          <span className="text-[#CBD5E1]" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="font-medium text-[#0F172A]">
+                            {job.taskName || job.taskId.slice(0, 8)}
+                          </span>
+                          <span className="text-[#CBD5E1]" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="font-mono tabular-nums text-[#475569]">
+                            {job.itemCount} 条
+                          </span>
+                          <span className="text-[#CBD5E1]" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="font-mono text-[11px] text-[#94A3B8]">
+                            #{job.id.slice(0, 8)}
+                          </span>
+                        </div>
+                        {job.result ? (
+                          <div className="font-mono text-[11px] tabular-nums text-[#64748B]">
+                            处理 {job.result.processed} · 推荐 {job.result.recommended} · 过滤{' '}
+                            {job.result.filtered} · 追价 {job.result.priceUpdated} · 复用缓存{' '}
+                            {job.result.skippedAiCount}
+                            {job.result.delistedCount > 0
+                              ? ` · 疑似下架 ${job.result.delistedCount}`
+                              : ''}
+                          </div>
+                        ) : job.error ? (
+                          <div className="text-[11px] text-[#B91C1C]">{job.error}</div>
+                        ) : null}
+                      </div>
+                      <span className="font-mono text-[11px] tabular-nums text-[#94A3B8] shrink-0">
+                        {formatDateTime(job.finishedAt || job.createdAt)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {/* B. Encrypted Xianyu Account Cookie Vault */}

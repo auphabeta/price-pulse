@@ -331,8 +331,14 @@ export async function createUserItem(
     description: string;
     alertConfig: { enabled: boolean; targetPrice: number; dropPercentThreshold: number };
     copyBreakdown?: Omit<CopyBreakdown, 'analyzedAt'>;
-    source?: 'manual' | 'ai_capture';
+    source?: 'manual' | 'ai_capture' | 'monitor';
     initialNote?: string;
+    initialPriceHistory?: Array<{
+      price: number;
+      recordedAt: string | Date;
+      source?: 'manual' | 'ai_capture' | 'seed' | 'monitor';
+      note?: string;
+    }>;
   }
 ): Promise<{ item: CompetitorItem; triggeredAlert: PriceAlertEvent | null }> {
   try {
@@ -380,18 +386,39 @@ export async function createUserItem(
       })
       .returning();
 
-    const [insertedPoint] = await db
-      .insert(pricePoints)
-      .values({
-        id: pointId,
-        itemId,
-        userUid: uid,
-        price: payload.currentPrice,
-        recordedAt: now,
-        note: payload.initialNote || '首次收录报价',
-        source: payload.source === 'ai_capture' ? 'ai_capture' : 'manual',
-      })
-      .returning();
+    const pointSource =
+      payload.source === 'monitor'
+        ? 'monitor'
+        : payload.source === 'ai_capture'
+          ? 'ai_capture'
+          : 'manual';
+
+    const historySeed =
+      Array.isArray(payload.initialPriceHistory) && payload.initialPriceHistory.length > 0
+        ? payload.initialPriceHistory.map((pt, idx, arr) => ({
+            id: `ph-${crypto.randomUUID().slice(0, 10)}`,
+            itemId,
+            userUid: uid,
+            price: pt.price,
+            recordedAt: new Date(pt.recordedAt),
+            note:
+              pt.note ||
+              (idx === arr.length - 1 ? payload.initialNote || '导入价格雷达' : '盯盘历史价格'),
+            source: pt.source || 'monitor',
+          }))
+        : [
+            {
+              id: pointId,
+              itemId,
+              userUid: uid,
+              price: payload.currentPrice,
+              recordedAt: now,
+              note: payload.initialNote || '首次收录报价',
+              source: pointSource,
+            },
+          ];
+
+    const insertedPoints = await db.insert(pricePoints).values(historySeed).returning();
 
     let triggeredAlert: PriceAlertEvent | null = null;
     if (insertedItem.alertEnabled && insertedItem.currentPrice <= insertedItem.alertTargetPrice) {
@@ -421,7 +448,7 @@ export async function createUserItem(
     }
 
     return {
-      item: mapItemRow(insertedItem, [insertedPoint]),
+      item: mapItemRow(insertedItem, insertedPoints),
       triggeredAlert,
     };
   } catch (error) {

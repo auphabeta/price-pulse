@@ -2,13 +2,21 @@ import { relations } from 'drizzle-orm';
 import {
   boolean,
   doublePrecision,
+  index,
   integer,
   jsonb,
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import type { CopyBreakdown, MyServiceTier, ServiceTier } from '../types.ts';
+import type {
+  CopyBreakdown,
+  MonitorIngestItemInput,
+  MonitorIngestJobResultSummary,
+  MyServiceTier,
+  ServiceTier,
+} from '../types.ts';
 
 export const users = pgTable('users', {
   uid: text('uid').primaryKey(),
@@ -136,40 +144,105 @@ export const monitorTasks = pgTable('monitor_tasks', {
   autoImportScore: integer('auto_import_score').notNull().default(0),
   intervalMinutes: integer('interval_minutes').notNull().default(30),
   enabled: boolean('enabled').notNull().default(true),
+  criteriaVersion: integer('criteria_version').notNull().default(1),
   lastRunAt: timestamp('last_run_at'),
   lastRunSummary: text('last_run_summary').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
-export const monitorHits = pgTable('monitor_hits', {
-  id: text('id').primaryKey(),
-  userUid: text('user_uid')
-    .references(() => users.uid, { onDelete: 'cascade' })
-    .notNull(),
-  taskId: text('task_id')
-    .references(() => monitorTasks.id, { onDelete: 'cascade' })
-    .notNull(),
-  externalId: text('external_id').notNull(),
-  platform: text('platform').notNull().default('xianyu'),
-  title: text('title').notNull(),
-  sellerName: text('seller_name').notNull().default('未知卖家'),
-  price: doublePrecision('price').notNull(),
-  originalPrice: doublePrecision('original_price'),
-  region: text('region').notNull().default(''),
-  salesSignal: text('sales_signal').notNull().default(''),
-  sourceUrl: text('source_url').notNull().default(''),
-  description: text('description').notNull().default(''),
-  aiScore: integer('ai_score').notNull().default(0),
-  aiVerdict: text('ai_verdict').notNull().default('pending'),
-  aiReason: text('ai_reason').notNull().default(''),
-  aiTip: text('ai_tip').notNull().default(''),
-  status: text('status').notNull().default('new'),
-  linkedItemId: text('linked_item_id').references(() => competitorItems.id, {
-    onDelete: 'set null',
-  }),
-  capturedAt: timestamp('captured_at').defaultNow().notNull(),
-});
+export const monitorHits = pgTable(
+  'monitor_hits',
+  {
+    id: text('id').primaryKey(),
+    userUid: text('user_uid')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    taskId: text('task_id')
+      .references(() => monitorTasks.id, { onDelete: 'cascade' })
+      .notNull(),
+    externalId: text('external_id').notNull(),
+    platform: text('platform').notNull().default('xianyu'),
+    title: text('title').notNull(),
+    sellerName: text('seller_name').notNull().default('未知卖家'),
+    price: doublePrecision('price').notNull(),
+    originalPrice: doublePrecision('original_price'),
+    previousPrice: doublePrecision('previous_price'),
+    region: text('region').notNull().default(''),
+    salesSignal: text('sales_signal').notNull().default(''),
+    sourceUrl: text('source_url').notNull().default(''),
+    description: text('description').notNull().default(''),
+    aiScore: integer('ai_score').notNull().default(0),
+    aiVerdict: text('ai_verdict').notNull().default('pending'),
+    aiReason: text('ai_reason').notNull().default(''),
+    aiTip: text('ai_tip').notNull().default(''),
+    status: text('status').notNull().default('new'),
+    linkedItemId: text('linked_item_id').references(() => competitorItems.id, {
+      onDelete: 'set null',
+    }),
+    capturedAt: timestamp('captured_at').defaultNow().notNull(),
+    firstSeenAt: timestamp('first_seen_at').defaultNow().notNull(),
+    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
+    lastEvent: text('last_event').notNull().default('new'),
+    lastEventAt: timestamp('last_event_at').defaultNow().notNull(),
+    missCount: integer('miss_count').notNull().default(0),
+    criteriaVersion: integer('criteria_version').notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex('monitor_hits_user_task_ext_uidx').on(
+      table.userUid,
+      table.taskId,
+      table.externalId
+    ),
+  ]
+);
+
+export const monitorHitPrices = pgTable(
+  'monitor_hit_prices',
+  {
+    id: text('id').primaryKey(),
+    hitId: text('hit_id')
+      .references(() => monitorHits.id, { onDelete: 'cascade' })
+      .notNull(),
+    userUid: text('user_uid')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    price: doublePrecision('price').notNull(),
+    recordedAt: timestamp('recorded_at').defaultNow().notNull(),
+    source: text('source').notNull().default('webhook'),
+  },
+  (table) => [index('monitor_hit_prices_hit_recorded_idx').on(table.hitId, table.recordedAt)]
+);
+
+export const monitorIngestJobs = pgTable(
+  'monitor_ingest_jobs',
+  {
+    id: text('id').primaryKey(),
+    userUid: text('user_uid')
+      .references(() => users.uid, { onDelete: 'cascade' })
+      .notNull(),
+    taskId: text('task_id')
+      .references(() => monitorTasks.id, { onDelete: 'cascade' })
+      .notNull(),
+    payload: jsonb('payload').$type<MonitorIngestItemInput[]>().notNull().default([]),
+    options: jsonb('options')
+      .$type<{ runAi: boolean; sendNotifications: boolean; snapshot: boolean; source?: string }>()
+      .notNull()
+      .default({ runAi: true, sendNotifications: true, snapshot: false }),
+    itemCount: integer('item_count').notNull().default(0),
+    status: text('status').notNull().default('queued'),
+    attempts: integer('attempts').notNull().default(0),
+    result: jsonb('result').$type<MonitorIngestJobResultSummary | null>(),
+    error: text('error').notNull().default(''),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    startedAt: timestamp('started_at'),
+    finishedAt: timestamp('finished_at'),
+  },
+  (table) => [
+    index('monitor_ingest_jobs_status_created_idx').on(table.status, table.createdAt),
+    index('monitor_ingest_jobs_user_created_idx').on(table.userUid, table.createdAt),
+  ]
+);
 
 export const monitorAccounts = pgTable('monitor_accounts', {
   id: text('id').primaryKey(),
@@ -293,7 +366,7 @@ export const monitorTasksRelations = relations(monitorTasks, ({ one, many }) => 
   hits: many(monitorHits),
 }));
 
-export const monitorHitsRelations = relations(monitorHits, ({ one }) => ({
+export const monitorHitsRelations = relations(monitorHits, ({ one, many }) => ({
   user: one(users, {
     fields: [monitorHits.userUid],
     references: [users.uid],
@@ -305,6 +378,29 @@ export const monitorHitsRelations = relations(monitorHits, ({ one }) => ({
   linkedItem: one(competitorItems, {
     fields: [monitorHits.linkedItemId],
     references: [competitorItems.id],
+  }),
+  priceHistory: many(monitorHitPrices),
+}));
+
+export const monitorHitPricesRelations = relations(monitorHitPrices, ({ one }) => ({
+  hit: one(monitorHits, {
+    fields: [monitorHitPrices.hitId],
+    references: [monitorHits.id],
+  }),
+  user: one(users, {
+    fields: [monitorHitPrices.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const monitorIngestJobsRelations = relations(monitorIngestJobs, ({ one }) => ({
+  user: one(users, {
+    fields: [monitorIngestJobs.userUid],
+    references: [users.uid],
+  }),
+  task: one(monitorTasks, {
+    fields: [monitorIngestJobs.taskId],
+    references: [monitorTasks.id],
   }),
 }));
 

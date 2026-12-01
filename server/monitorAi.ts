@@ -219,7 +219,8 @@ export async function draftMonitorTaskFromNaturalLanguage(
 export async function evaluateMonitorListing(
   task: MonitorTask,
   listing: MonitorIngestItemInput,
-  activeThirdParty: ActiveThirdPartyAiConfig | null
+  activeThirdParty: ActiveThirdPartyAiConfig | null,
+  warnings: string[] = []
 ): Promise<{
   score: number;
   verdict: 'recommended' | 'filtered';
@@ -229,6 +230,7 @@ export async function evaluateMonitorListing(
   const systemPrompt =
     '你是资深闲鱼商品风控与竞品运营评估师。根据用户的监控任务要求，判断一条闲鱼商品是「高价值推荐(recommended)」还是「噪声过滤(filtered)」。' +
     '重点识别：引流假低价（如标价1元/9.9元实为定金或咨询费）、配件充主机、纯卖网盘教程冒充部署服务、成色或范围明显不符。' +
+    '注意：若输入中包含 unverifiedFields（未能自动校验的字段如地区未知或包邮未知），请在评审与 tip 中提醒用户人工核实。' +
     '只输出严格 JSON：{ "score": 0-100整数, "verdict": "recommended"或"filtered", "reason": "简明判断依据（40字内）", "tip": "给卖家/买家的实操定价或避坑提示（40字内）" }。';
 
   const userPrompt = JSON.stringify(
@@ -238,15 +240,18 @@ export async function evaluateMonitorListing(
         keyword: task.keyword,
         priceRange: [task.minPrice ?? null, task.maxPrice ?? null],
         region: task.region || '',
+        freeShippingOnly: task.freeShippingOnly,
         excludeKeywords: task.excludeKeywords,
         aiCriteria: task.aiCriteria,
       },
+      unverifiedFields: warnings,
       listing: {
         title: listing.title,
         price: listing.price,
         originalPrice: listing.originalPrice ?? null,
         sellerName: listing.sellerName || '未知卖家',
         region: listing.region || '',
+        freeShipping: listing.freeShipping ?? null,
         salesSignal: listing.salesSignal || '',
         description: (listing.description || '').slice(0, 600),
       },

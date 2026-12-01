@@ -1,7 +1,8 @@
-import crypto from 'crypto';
 import type {
   CompetitorItem,
   MonitorHit,
+  MonitorHitEventType,
+  MonitorHitPriceSource,
   MonitorIngestItemInput,
   MonitorIngestResult,
   MonitorTask,
@@ -15,29 +16,76 @@ import {
   getActiveThirdPartyAiConfig,
 } from '../src/db/repository.ts';
 import {
+  findExistingMonitorHit,
   findMatchingCompetitorItem,
   getActiveDecryptedMonitorAccount,
   listAllEnabledMonitorTasks,
+  processSnapshotMissingHits,
+  recordMonitorHitPrice,
   updateUserMonitorTask,
   upsertMonitorHit,
 } from '../src/db/monitorRepository.ts';
 import { evaluateMonitorListing } from './monitorAi.ts';
-import { dispatchUserNotifications } from './notifier.ts';
+import { dispatchUserNotifications, type OutboundNotificationPayload } from './notifier.ts';
+import {
+  buildExternalId,
+  checkHardRules,
+  classifyHitChange,
+  inferFreeShippingFromText,
+} from './monitorRules.ts';
 
-// Per-token sliding window rate limiter for external webhook ingest (max 60 calls / 5 min)
-const ingestRateMap = new Map<string, number[]>();
+// Single-instance in-memory sliding window rate limiter for external webhook ingest.
+// Note: for multi-instance deployments, migrate this state to PostgreSQL or Redis.
+const ingestRequestRateMap = new Map<string, number[]>();
+const ingestItemRateMap = new Map<string, Array<{ ts: number; count: number }>>();
 
-export function checkWebhookIngestRateLimit(tokenKey: string): boolean {
+export function getIngestLimits() {
+  const maxItemsPerRequest = Math.max(
+    1,
+    Number(process.env.INGEST_MAX_ITEMS_PER_REQUEST) || 200
+  );
+  const maxRequestsPer5Min = Math.max(
+    1,
+    Number(process.env.INGEST_RATE_LIMIT_PER_5MIN) || 300
+  );
+  const maxItemsPer5Min = Math.max(1, Number(process.env.INGEST_ITEMS_PER_5MIN) || 3000);
+  return { maxItemsPerRequest, maxRequestsPer5Min, maxItemsPer5Min };
+}
+
+export function checkWebhookIngestRateLimit(
+  tokenKey: string,
+  incomingItemCount = 1
+): { allowed: boolean; reason?: string } {
+  const { maxRequestsPer5Min, maxItemsPer5Min } = getIngestLimits();
   const now = Date.now();
   const windowMs = 5 * 60 * 1000;
-  const recent = (ingestRateMap.get(tokenKey) || []).filter((ts) => now - ts < windowMs);
-  if (recent.length >= 60) {
-    ingestRateMap.set(tokenKey, recent);
-    return false;
+
+  const recentReqs = (ingestRequestRateMap.get(tokenKey) || []).filter((ts) => now - ts < windowMs);
+  if (recentReqs.length >= maxRequestsPer5Min) {
+    ingestRequestRateMap.set(tokenKey, recentReqs);
+    return {
+      allowed: false,
+      reason: `请求频率过高，请稍后重试（每 5 分钟最多 ${maxRequestsPer5Min} 次请求）`,
+    };
   }
-  recent.push(now);
-  ingestRateMap.set(tokenKey, recent);
-  return true;
+
+  const recentItems = (ingestItemRateMap.get(tokenKey) || []).filter(
+    (entry) => now - entry.ts < windowMs
+  );
+  const itemSum = recentItems.reduce((acc, e) => acc + e.count, 0);
+  if (itemSum + incomingItemCount > maxItemsPer5Min) {
+    ingestItemRateMap.set(tokenKey, recentItems);
+    return {
+      allowed: false,
+      reason: `5 分钟内累计入库商品条数超出软上限（${maxItemsPer5Min} 条），请降低推送频率`,
+    };
+  }
+
+  recentReqs.push(now);
+  ingestRequestRateMap.set(tokenKey, recentReqs);
+  recentItems.push({ ts: now, count: Math.max(1, incomingItemCount) });
+  ingestItemRateMap.set(tokenKey, recentItems);
+  return { allowed: true };
 }
 
 let cachedPlaywrightModule: unknown | null | undefined = undefined;
@@ -87,89 +135,78 @@ export async function getPlaywrightCapability(): Promise<PlaywrightCapabilitySta
   };
 }
 
-function buildExternalId(listing: MonitorIngestItemInput): string {
-  if (listing.externalId && listing.externalId.trim()) {
-    return listing.externalId.trim().slice(0, 120);
-  }
-  if (listing.sourceUrl && listing.sourceUrl.trim()) {
-    const idMatch = listing.sourceUrl.match(/[?&]id=(\d+)/i);
-    if (idMatch?.[1]) return `xy-${idMatch[1]}`;
-    return crypto.createHash('sha1').update(listing.sourceUrl.trim()).digest('hex').slice(0, 20);
-  }
-  const basis = `${listing.title.trim()}|${(listing.sellerName || '').trim()}`;
-  return crypto.createHash('sha1').update(basis).digest('hex').slice(0, 20);
+export type MonitorEvaluatorFn = (
+  task: MonitorTask,
+  listing: MonitorIngestItemInput,
+  warnings: string[]
+) => Promise<{
+  score: number;
+  verdict: 'recommended' | 'filtered';
+  reason: string;
+  tip: string;
+}>;
+
+export type MonitorNotifierFn = (
+  userUid: string,
+  eventType: 'price_drop' | 'monitor_hit' | 'hit_price_down' | 'hit_delisted',
+  payload: OutboundNotificationPayload
+) => Promise<number>;
+
+export interface IngestListingsOptions {
+  runAi?: boolean;
+  sendNotifications?: boolean;
+  snapshot?: boolean;
+  source?: MonitorHitPriceSource;
+  missThreshold?: number;
+  skipTaskSummaryUpdate?: boolean;
+  evaluator?: MonitorEvaluatorFn;
+  notifier?: MonitorNotifierFn;
 }
 
-function checkHardRules(
-  task: MonitorTask,
-  listing: MonitorIngestItemInput
-): { passed: boolean; reason?: string } {
-  if (task.minPrice !== undefined && listing.price < task.minPrice) {
-    return {
-      passed: false,
-      reason: `标价 ¥${listing.price} 低于任务下限 ¥${task.minPrice}（疑似引流/定金价）`,
-    };
-  }
-  if (task.maxPrice !== undefined && listing.price > task.maxPrice) {
-    return {
-      passed: false,
-      reason: `标价 ¥${listing.price} 超出任务预算上限 ¥${task.maxPrice}`,
-    };
-  }
-
-  const combinedText = `${listing.title} ${listing.description || ''}`.toLowerCase();
-  for (const kw of task.excludeKeywords) {
-    const clean = kw.trim().toLowerCase();
-    if (clean && combinedText.includes(clean)) {
-      return {
-        passed: false,
-        reason: `命中排除词「${kw}」已自动过滤`,
-      };
-    }
-  }
-
-  if (task.region && task.region.trim()) {
-    const targetRegion = task.region.trim().toLowerCase();
-    const itemRegion = (listing.region || '').trim().toLowerCase();
-    if (itemRegion && !itemRegion.includes(targetRegion)) {
-      return {
-        passed: false,
-        reason: `商品地区「${listing.region}」不在目标区域「${task.region}」内`,
-      };
-    }
-  }
-
-  if (task.freeShippingOnly && listing.freeShipping === false) {
-    return {
-      passed: false,
-      reason: '该商品未包邮，不符合任务「仅看包邮」条件',
-    };
-  }
-
-  return { passed: true };
+function prefixWarnings(reason: string, warnings: string[]): string {
+  if (!warnings.length) return reason;
+  const tag = `【${warnings.join('；')}】`;
+  return reason.startsWith(tag) ? reason : `${tag}${reason}`;
 }
 
 export async function ingestListingsForTask(
   userUid: string,
   task: MonitorTask,
   listings: MonitorIngestItemInput[],
-  options?: { runAi?: boolean; sendNotifications?: boolean }
+  options?: IngestListingsOptions
 ): Promise<MonitorIngestResult> {
   const runAi = options?.runAi !== false;
   const sendNotifications = options?.sendNotifications !== false;
-  const activeThirdParty = runAi ? await getActiveThirdPartyAiConfig(userUid) : null;
+  const source: MonitorHitPriceSource = options?.source || 'webhook';
+  const missThreshold = Math.max(
+    1,
+    options?.missThreshold || Number(process.env.MONITOR_MISS_THRESHOLD) || 3
+  );
+  const notifier: MonitorNotifierFn = options?.notifier || dispatchUserNotifications;
+
+  let cachedThirdParty: Awaited<ReturnType<typeof getActiveThirdPartyAiConfig>> | undefined;
+  const getThirdPartyOnce = async () => {
+    if (cachedThirdParty === undefined) {
+      cachedThirdParty = await getActiveThirdPartyAiConfig(userUid);
+    }
+    return cachedThirdParty;
+  };
 
   const hits: MonitorHit[] = [];
   const priceUpdatedItems: CompetitorItem[] = [];
   const autoImportedItems: CompetitorItem[] = [];
   const triggeredAlerts: PriceAlertEvent[] = [];
+  const seenExternalIds = new Set<string>();
+
   let recommended = 0;
   let filtered = 0;
+  let newCount = 0;
+  let priceChanged = 0;
+  let delistedCount = 0;
+  let skippedAiCount = 0;
   let notificationsSent = 0;
 
-  const limitedListings = listings.slice(0, 20);
-
-  for (const rawItem of limitedListings) {
+  for (const rawItem of listings) {
     const title = String(rawItem.title || '').trim();
     const price = Number(rawItem.price);
     if (!title || !Number.isFinite(price) || price <= 0) continue;
@@ -179,8 +216,9 @@ export async function ingestListingsForTask(
     const sourceUrl = String(rawItem.sourceUrl || '').trim();
     const description = String(rawItem.description || '').trim();
     const externalId = buildExternalId(rawItem);
+    seenExternalIds.add(externalId);
 
-    // 1. Check if this item is already tracked in the user's Competitor Radar -> auto price tracking!
+    // 1. Check if already tracked in the user's Competitor Radar -> auto price tracking!
     const existingMatch = await findMatchingCompetitorItem(userUid, {
       sourceUrl,
       title,
@@ -189,7 +227,13 @@ export async function ingestListingsForTask(
 
     if (existingMatch) {
       let linkedAlert: PriceAlertEvent | null = null;
-      if (Math.abs(existingMatch.currentPrice - price) >= 0.01) {
+      const existingHit = await findExistingMonitorHit(userUid, task.id, externalId);
+      const changed = Math.abs(existingMatch.currentPrice - price) >= 0.01;
+      let event: MonitorHitEventType | 'none' = existingHit ? 'none' : 'new';
+
+      if (changed) {
+        event = price < existingMatch.currentPrice ? 'price_down' : 'price_up';
+        priceChanged += 1;
         const snap = await addUserPriceSnapshot(
           userUid,
           existingMatch.id,
@@ -203,7 +247,7 @@ export async function ingestListingsForTask(
             linkedAlert = snap.triggeredAlert;
             triggeredAlerts.push(snap.triggeredAlert);
             if (sendNotifications) {
-              const sent = await dispatchUserNotifications(userUid, 'price_drop', {
+              const sent = await notifier(userUid, 'price_drop', {
                 event: 'price_drop',
                 title: `竞品降价预警 · ¥${snap.triggeredAlert.previousPrice} → ¥${snap.triggeredAlert.newPrice}`,
                 summary: snap.triggeredAlert.itemTitle,
@@ -221,6 +265,9 @@ export async function ingestListingsForTask(
         }
       }
 
+      if (!existingHit) newCount += 1;
+      skippedAiCount += 1;
+
       const hit = await upsertMonitorHit(userUid, {
         taskId: task.id,
         externalId,
@@ -229,6 +276,7 @@ export async function ingestListingsForTask(
         sellerName,
         price,
         originalPrice: rawItem.originalPrice,
+        previousPrice: changed ? existingMatch.currentPrice : existingHit?.previousPrice ?? null,
         region: rawItem.region,
         salesSignal: rawItem.salesSignal,
         sourceUrl,
@@ -237,19 +285,106 @@ export async function ingestListingsForTask(
         aiVerdict: 'recommended',
         aiReason: linkedAlert
           ? `已监控竞品触发降价：¥${linkedAlert.previousPrice} → ¥${price}`
-          : existingMatch.currentPrice === price
-            ? '已监控竞品价格无变化（已跳过重复入库）'
-            : `已监控竞品自动追价：¥${existingMatch.currentPrice} → ¥${price}`,
+          : changed
+            ? `已监控竞品自动追价：¥${existingMatch.currentPrice} → ¥${price}`
+            : '已监控竞品价格无变化（已跳过重复入库）',
         aiTip: '已自动同步至「价格雷达总览」趋势曲线',
         status: 'price_updated',
         linkedItemId: existingMatch.id,
+        lastEvent: event === 'none' ? existingHit?.lastEvent || 'new' : event,
+        updateEventTimestamp: event !== 'none',
+        missCount: 0,
+        criteriaVersion: task.criteriaVersion,
       });
+
+      if (!existingHit || changed) {
+        await recordMonitorHitPrice(userUid, hit.id, price, source);
+      }
+
       hits.push({ ...hit, taskName: task.name });
       recommended += 1;
       continue;
     }
 
-    // 2. Hard-rule filtering (zero AI cost for obvious mismatches)
+    // 2. Check if already seen in monitor_hits -> skip AI when unchanged / already evaluated!
+    const existingHit = await findExistingMonitorHit(userUid, task.id, externalId);
+    const change = classifyHitChange(existingHit, rawItem, {
+      taskCriteriaVersion: task.criteriaVersion,
+    });
+
+    if (change.event === 'new') newCount += 1;
+    if (change.event === 'price_down' || change.event === 'price_up') priceChanged += 1;
+    if (change.event === 'delisted') delistedCount += 1;
+
+    if (existingHit && !change.shouldReevaluateAi) {
+      skippedAiCount += 1;
+
+      const updatedHit = await upsertMonitorHit(userUid, {
+        taskId: task.id,
+        externalId,
+        platform,
+        title,
+        sellerName,
+        price,
+        originalPrice: rawItem.originalPrice ?? existingHit.originalPrice,
+        previousPrice:
+          change.previousPrice !== undefined ? change.previousPrice : existingHit.previousPrice ?? null,
+        region: rawItem.region || existingHit.region,
+        salesSignal: rawItem.salesSignal || existingHit.salesSignal,
+        sourceUrl: sourceUrl || existingHit.sourceUrl,
+        description: description || existingHit.description,
+        aiScore: existingHit.aiScore,
+        aiVerdict: existingHit.aiVerdict,
+        aiReason: existingHit.aiReason,
+        aiTip: existingHit.aiTip,
+        status: existingHit.status,
+        linkedItemId: existingHit.linkedItemId ?? null,
+        lastEvent: change.event === 'none' ? existingHit.lastEvent : change.event,
+        updateEventTimestamp: change.event !== 'none',
+        missCount: change.event === 'delisted' ? existingHit.missCount : 0,
+        criteriaVersion: existingHit.criteriaVersion,
+      });
+
+      if (change.recordPrice) {
+        await recordMonitorHitPrice(userUid, updatedHit.id, price, source);
+      }
+
+      if (sendNotifications && change.shouldNotifyDrop && change.previousPrice !== undefined) {
+        const sent = await notifier(userUid, 'hit_price_down', {
+          event: 'hit_price_down',
+          title: `盯盘商品降价 · ¥${change.previousPrice} → ¥${price}（降 ${change.priceDropPercent}%）`,
+          summary: title,
+          details: [
+            `任务：${task.name}`,
+            `卖家：${sellerName}${rawItem.region ? ` · ${rawItem.region}` : ''}`,
+            `降幅：直降 ¥${change.priceDropAmount}（${change.priceDropPercent}%）`,
+            `历史 AI 评分：${existingHit.aiScore} 分`,
+          ],
+          linkUrl: sourceUrl || existingHit.sourceUrl || undefined,
+        });
+        notificationsSent += sent;
+      } else if (sendNotifications && change.shouldNotifyDelisted) {
+        const sent = await notifier(userUid, 'hit_delisted', {
+          event: 'hit_delisted',
+          title: `盯盘商品已下架/售出 · ¥${price}`,
+          summary: title,
+          details: [
+            `任务：${task.name}`,
+            `卖家：${sellerName}`,
+            `状态：${rawItem.status === 'sold' ? '已卖出' : '已下架'}`,
+          ],
+          linkUrl: sourceUrl || existingHit.sourceUrl || undefined,
+        });
+        notificationsSent += sent;
+      }
+
+      hits.push({ ...updatedHit, taskName: task.name });
+      if (updatedHit.aiVerdict === 'recommended') recommended += 1;
+      else filtered += 1;
+      continue;
+    }
+
+    // 3. New listing OR re-evaluation needed (criteriaVersion changed / previously filtered item dropped in price)
     const hardCheck = checkHardRules(task, rawItem);
     let aiScore = 0;
     let aiVerdict: 'recommended' | 'filtered' = 'filtered';
@@ -263,33 +398,39 @@ export async function ingestListingsForTask(
       aiTip = '可在监控任务中调整价格上下限或排除词';
     } else if (runAi) {
       try {
-        const evalRes = await evaluateMonitorListing(task, rawItem, activeThirdParty);
+        const evalRes = options?.evaluator
+          ? await options.evaluator(task, rawItem, hardCheck.warnings)
+          : await evaluateMonitorListing(task, rawItem, await getThirdPartyOnce(), hardCheck.warnings);
         aiScore = evalRes.score;
         aiVerdict = evalRes.verdict;
-        aiReason = evalRes.reason;
+        aiReason = prefixWarnings(evalRes.reason, hardCheck.warnings);
         aiTip = evalRes.tip;
       } catch (err) {
-        // Fallback transparently when AI is temporarily unreachable: mark pending-like low-confidence pass
         aiScore = 60;
         aiVerdict = 'recommended';
-        aiReason = `硬规则已通过（AI 评审暂不可用：${(err as Error).message.slice(0, 48)}）`;
+        aiReason = prefixWarnings(
+          `硬规则已通过（AI 评审暂不可用：${(err as Error).message.slice(0, 48)}）`,
+          hardCheck.warnings
+        );
         aiTip = '建议人工复核后再决定是否收入竞品库';
       }
     } else {
       aiScore = 72;
       aiVerdict = 'recommended';
-      aiReason = '符合价格带与排除词硬规则';
+      aiReason = prefixWarnings('符合价格带与排除词硬规则', hardCheck.warnings);
       aiTip = '点击「收入价格雷达」即可持续追踪价格曲线';
     }
 
-    let finalStatus: 'new' | 'imported' = 'new';
-    let linkedItemId: string | null = null;
+    let finalStatus: 'new' | 'imported' = existingHit?.status === 'imported' ? 'imported' : 'new';
+    let linkedItemId: string | null = existingHit?.linkedItemId ?? null;
 
-    // 3. Auto-import into competitor radar if score exceeds task.autoImportScore
+    // 4. Auto-import into competitor radar if score exceeds task.autoImportScore and not already linked/ignored
     if (
       aiVerdict === 'recommended' &&
       task.autoImportScore >= 60 &&
-      aiScore >= task.autoImportScore
+      aiScore >= task.autoImportScore &&
+      !linkedItemId &&
+      existingHit?.status !== 'ignored'
     ) {
       const targetPrice = Math.max(10, Math.round(price * 0.85));
       const created = await createUserItem(userUid, {
@@ -308,7 +449,7 @@ export async function ingestListingsForTask(
           targetPrice,
           dropPercentThreshold: 15,
         },
-        source: 'ai_capture',
+        source: 'monitor',
         initialNote: `自动盯盘高分入库（${task.name} · AI ${aiScore}分）`,
       });
       autoImportedItems.push(created.item);
@@ -327,6 +468,8 @@ export async function ingestListingsForTask(
       sellerName,
       price,
       originalPrice: rawItem.originalPrice,
+      previousPrice:
+        change.previousPrice !== undefined ? change.previousPrice : existingHit?.previousPrice ?? null,
       region: rawItem.region,
       salesSignal: rawItem.salesSignal,
       sourceUrl,
@@ -337,15 +480,27 @@ export async function ingestListingsForTask(
       aiTip,
       status: finalStatus,
       linkedItemId,
+      lastEvent: change.event === 'none' ? existingHit?.lastEvent || 'new' : change.event,
+      updateEventTimestamp: !existingHit || change.event !== 'none',
+      missCount: 0,
+      criteriaVersion: task.criteriaVersion,
     });
+
+    if (change.recordPrice) {
+      await recordMonitorHitPrice(userUid, savedHit.id, price, source);
+    }
+
     hits.push({ ...savedHit, taskName: task.name });
 
     if (aiVerdict === 'recommended') {
       recommended += 1;
-      if (sendNotifications) {
-        const sent = await dispatchUserNotifications(userUid, 'monitor_hit', {
-          event: 'monitor_hit',
-          title: `闲鱼盯盘命中（AI ${aiScore}分）· ¥${price}`,
+      if (sendNotifications && savedHit.status !== 'ignored') {
+        const isDropPromotion = change.event === 'price_down' && change.previousPrice !== undefined;
+        const sent = await notifier(userUid, isDropPromotion ? 'hit_price_down' : 'monitor_hit', {
+          event: isDropPromotion ? 'hit_price_down' : 'monitor_hit',
+          title: isDropPromotion
+            ? `降价进入目标带（AI ${aiScore}分）· ¥${change.previousPrice} → ¥${price}`
+            : `闲鱼盯盘命中（AI ${aiScore}分）· ¥${price}`,
           summary: title,
           details: [
             `任务：${task.name}`,
@@ -363,18 +518,35 @@ export async function ingestListingsForTask(
     }
   }
 
-  const summary = `处理 ${hits.length} 条 · AI 推荐 ${recommended} · 过滤 ${filtered}${
-    priceUpdatedItems.length > 0 ? ` · 自动追价 ${priceUpdatedItems.length}` : ''
-  }`;
-  await updateUserMonitorTask(userUid, task.id, {
-    lastRunAt: new Date(),
-    lastRunSummary: summary,
-  });
+  // 5. Snapshot suspected-delisting tracking (only when caller declares snapshot: true; no notification)
+  if (options?.snapshot) {
+    const suspected = await processSnapshotMissingHits(
+      userUid,
+      task.id,
+      seenExternalIds,
+      missThreshold
+    );
+    delistedCount += suspected;
+  }
+
+  if (!options?.skipTaskSummaryUpdate) {
+    const summary = `处理 ${hits.length} 条 · 推荐 ${recommended} · 过滤 ${filtered}${
+      priceChanged > 0 ? ` · 改价 ${priceChanged}` : ''
+    }${skippedAiCount > 0 ? ` · 跳过AI ${skippedAiCount}` : ''}`;
+    await updateUserMonitorTask(userUid, task.id, {
+      lastRunAt: new Date(),
+      lastRunSummary: summary,
+    });
+  }
 
   return {
     processed: hits.length,
     recommended,
     filtered,
+    newCount,
+    priceChanged,
+    delistedCount,
+    skippedAiCount,
     priceUpdatedItems,
     autoImportedItems,
     triggeredAlerts,
@@ -467,8 +639,10 @@ export async function runPlaywrightTaskCrawl(
     await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForTimeout(3500);
 
-    const extracted = (await page.evaluate(() => {
-      const anchors = Array.from(document.querySelectorAll('a[href*="item?id="], a[href*="goofish.com/item"]'));
+    const rawExtracted = (await page.evaluate(() => {
+      const anchors = Array.from(
+        document.querySelectorAll('a[href*="item?id="], a[href*="goofish.com/item"]')
+      );
       const seen = new Set<string>();
       const results: Array<{
         title: string;
@@ -477,6 +651,7 @@ export async function runPlaywrightTaskCrawl(
         sourceUrl: string;
         salesSignal: string;
         region: string;
+        rawText: string;
       }> = [];
 
       for (const a of anchors) {
@@ -496,11 +671,22 @@ export async function runPlaywrightTaskCrawl(
           sourceUrl: href,
           salesSignal: wantMatch ? wantMatch[1] : '',
           region: '',
+          rawText: text.slice(0, 400),
         });
-        if (results.length >= 12) break;
+        if (results.length >= 20) break;
       }
       return results;
-    })) as MonitorIngestItemInput[];
+    })) as Array<MonitorIngestItemInput & { rawText?: string }>;
+
+    const extracted: MonitorIngestItemInput[] = rawExtracted.map((item) => ({
+      title: item.title,
+      price: item.price,
+      sellerName: item.sellerName,
+      sourceUrl: item.sourceUrl,
+      salesSignal: item.salesSignal,
+      region: item.region,
+      freeShipping: inferFreeShippingFromText(item.rawText || item.title),
+    }));
 
     if (!extracted.length) {
       await updateUserMonitorTask(userUid, task.id, {
@@ -509,13 +695,16 @@ export async function runPlaywrightTaskCrawl(
       });
       return {
         ok: false,
-        message: '未从闲鱼搜索页解析到商品卡片，可能是 Cookie 已过期或触发滑块验证，请更新 Cookie 或改用本地浏览器油猴脚本推送。',
+        message:
+          '未从闲鱼搜索页解析到商品卡片，可能是 Cookie 已过期或触发滑块验证，请更新 Cookie 或改用本地浏览器油猴脚本推送。',
       };
     }
 
     const ingestResult = await ingestListingsForTask(userUid, task, extracted, {
       runAi: true,
       sendNotifications: true,
+      snapshot: false, // First-page search results are incomplete snapshots
+      source: 'playwright',
     });
     return {
       ok: true,

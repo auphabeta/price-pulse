@@ -160,6 +160,9 @@ export interface AiProviderTestResult {
 
 export type MonitorHitVerdict = 'recommended' | 'filtered' | 'pending';
 export type MonitorHitStatus = 'new' | 'imported' | 'ignored' | 'price_updated';
+export type MonitorHitEventType = 'new' | 'price_down' | 'price_up' | 'delisted' | 'relisted';
+export type MonitorHitPriceSource = 'playwright' | 'webhook' | 'manual';
+export type MonitorIngestJobStatus = 'queued' | 'running' | 'done' | 'failed';
 
 export interface MonitorTask {
   id: string;
@@ -176,6 +179,7 @@ export interface MonitorTask {
   autoImportScore: number; // 0 means disabled; >= 60 means auto-import when AI score >= threshold
   intervalMinutes: number;
   enabled: boolean;
+  criteriaVersion: number;
   lastRunAt: string | null;
   lastRunSummary: string;
   totalHits: number;
@@ -208,6 +212,7 @@ export interface MonitorHit {
   sellerName: string;
   price: number;
   originalPrice?: number;
+  previousPrice?: number;
   region?: string;
   salesSignal?: string;
   sourceUrl: string;
@@ -219,6 +224,47 @@ export interface MonitorHit {
   status: MonitorHitStatus;
   linkedItemId?: string | null;
   capturedAt: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastEvent: MonitorHitEventType;
+  lastEventAt: string;
+  missCount: number;
+  criteriaVersion: number;
+}
+
+export interface MonitorHitPricePoint {
+  id: string;
+  hitId: string;
+  price: number;
+  recordedAt: string;
+  source: MonitorHitPriceSource;
+}
+
+export interface MonitorIngestJobResultSummary {
+  processed: number;
+  recommended: number;
+  filtered: number;
+  newCount: number;
+  priceChanged: number;
+  delistedCount: number;
+  priceUpdated: number;
+  autoImported: number;
+  skippedAiCount: number;
+  notificationsSent: number;
+}
+
+export interface MonitorIngestJobSummary {
+  id: string;
+  taskId: string;
+  taskName?: string;
+  itemCount: number;
+  status: MonitorIngestJobStatus;
+  attempts: number;
+  result: MonitorIngestJobResultSummary | null;
+  error: string;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
 }
 
 export interface MonitorAccountPublic {
@@ -268,6 +314,7 @@ export interface MonitorOverviewData {
   accounts: MonitorAccountPublic[];
   webhookToken: WebhookTokenPublic;
   playwright: PlaywrightCapabilityStatus;
+  recentJobs: MonitorIngestJobSummary[];
 }
 
 export interface MonitorIngestItemInput {
@@ -282,12 +329,17 @@ export interface MonitorIngestItemInput {
   sourceUrl?: string;
   description?: string;
   freeShipping?: boolean;
+  status?: 'on_sale' | 'delisted' | 'sold';
 }
 
 export interface MonitorIngestResult {
   processed: number;
   recommended: number;
   filtered: number;
+  newCount: number;
+  priceChanged: number;
+  delistedCount: number;
+  skippedAiCount: number;
   priceUpdatedItems: CompetitorItem[];
   autoImportedItems: CompetitorItem[];
   triggeredAlerts: PriceAlertEvent[];

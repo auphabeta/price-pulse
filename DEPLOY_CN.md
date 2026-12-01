@@ -451,3 +451,28 @@ sudo systemctl restart price-pulse
 
 随后在前端 **「自动盯盘监控 → 凭据与采集接入」** 中录入加密的闲鱼网页版 Cookie，并在 **「降价提醒中心 → 外部消息推送通道」** 配置企业微信、钉钉、飞书或 Bark 即可实现 24 小时无人值守巡检与推送。
 
+### 5.7 升级迁移：盯盘去重索引与价格历史回填
+
+如果从旧版本升级到包含「异步入库队列与价格历史」的新版本，建议按顺序执行以下 3 步：
+
+```bash
+cd /opt/price-pulse
+set -a && source .env && set +a
+
+# 1. 唯一索引生效前先清理历史重复的 monitor_hits（幂等安全）
+PGPASSWORD="$SQL_PASSWORD" psql -h "$SQL_HOST" -p "${SQL_PORT:-5432}" -U "$SQL_USER" -d "$SQL_DB_NAME" -f scripts/dedupe-monitor-hits.sql
+
+# 2. 推送最新 Drizzle 表结构（新增 monitor_hit_prices、monitor_ingest_jobs 与唯一索引）
+sudo -u www-data npx drizzle-kit push --config=src/db/drizzle.config.ts
+
+# 3. 为历史命中记录回填首条价格历史与首次/最近出现时间
+sudo -u www-data npx tsx scripts/backfill-monitor-hit-history.ts
+```
+
+可选异步入库队列环境变量（均带默认值）：
+- `INGEST_MAX_ITEMS_PER_REQUEST=200`：单次 Webhook 最大接收条数（超出返回 `413`）
+- `INGEST_RATE_LIMIT_PER_5MIN=300` / `INGEST_ITEMS_PER_5MIN=3000`：5 分钟窗口限流
+- `INGEST_WORKER_CONCURRENCY=2`：后台异步 Worker 并发度（同用户严格串行）
+- `MONITOR_MISS_THRESHOLD=3`：完整快照模式（`snapshot: true`）下连续未出现判定疑似下架的次数
+
+
